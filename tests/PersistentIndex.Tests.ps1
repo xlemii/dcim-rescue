@@ -503,7 +503,8 @@ Test-Case 'Copy and verify resume an incomplete scan before using its full index
             }
         }
         $result = Invoke-TestTask $mode
-        Assert ($result.Total -eq 6 -and $script:FakeSub.Reads -eq 1 -and $null -ne $script:State.Index) 'Task did not resume before using the completed plan.'
+        Assert ($result.Total -eq 6 -and $script:FakeSub.Reads -eq 1) 'Task did not resume before using the completed plan.'
+        Assert ($null -eq $script:State.Index -and (Test-Path -LiteralPath (Get-SavedIndexPath))) 'Resumed scan was not saved, or became the active index.'
         if ($mode -eq 'Copy') { Assert ($result.Copied -eq 3 -and $result.Skipped -eq 3) 'Resumed copy result is wrong.' }
         else { Assert ($result.Missing.Count -eq 6 -and $script:Copies -eq 0) 'Resumed verify result is wrong.' }
     }
