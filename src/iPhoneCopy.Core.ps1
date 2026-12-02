@@ -166,6 +166,7 @@ function Get-IPhoneFileList([switch]$RequireComplete, $ResumeCheckpoint = $null,
             Write-Log "  Can't open $fn - skipped" 'Error'; continue
         }
         $n = 0
+        $folderStart = $list.Count
         $items = $sub.Items()
         if ($RequireComplete -and $null -eq $items) { throw "Can't read $fn; the index was not saved." }
         $entries = @($items)
@@ -179,7 +180,14 @@ function Get-IPhoneFileList([switch]$RequireComplete, $ResumeCheckpoint = $null,
         Write-Log ("  {0}: {1} files" -f $fn, $n)
         if (Test-Stop) { return $null }
         if ($OnCheckpoint) {
-            if ((Get-IPhoneState).Status -ne 'Ready') { throw 'The phone disconnected; completed scan folders are kept for resume.' }
+            if ((Get-IPhoneState).Status -ne 'Ready') {
+                # The phone locked or disconnected while this folder was read, so its list may be
+                # incomplete. Drop it, wait for the phone and read the folder again instead of failing.
+                Write-Log "  The phone is not readable; $fn will be scanned again when it is back." 'Warn'
+                $list.RemoveRange($folderStart, $list.Count - $folderStart)
+                if (-not (Wait-IPhoneRoot)) { return $null }
+                $i--; continue
+            }
             $completed.Add($fn)
             $null = & $OnCheckpoint $folders $completed.ToArray() $list
         }
@@ -270,8 +278,9 @@ function Invoke-IPhoneCopy {
         [AllowEmptyCollection()][object[]]$FileList
     )
     Initialize-Run $Destination $Log $Progress $ShouldStop
-    $result = [pscustomobject]@{ Total = 0; TotalBytes = 0.0; Copied = 0; Skipped = 0; Failed = @(); Stopped = $false; Elapsed = [TimeSpan]::Zero }
+    $result = [pscustomobject]@{ Total = 0; TotalBytes = 0.0; Copied = 0; Skipped = 0; Failed = @(); NotOnPhone = @(); Stopped = $false; Elapsed = [TimeSpan]::Zero }
     $failed = New-Object System.Collections.Generic.List[string]
+    $notOnPhone = New-Object System.Collections.Generic.List[string]
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $sourceCache = @{}
     Set-KeepAwake $true
@@ -318,6 +327,11 @@ function Invoke-IPhoneCopy {
                         if ($item) {
                             $transferTimer.Start()
                             $status = Copy-IPhoneItem $item $destDir $target $f.Size $StallSeconds
+                        } elseif ($sourceCache.FolderName -eq $fn -and $null -ne $sourceCache.FileIndex -and
+                                  -not $sourceCache.FileIndex.ContainsKey($f.Name)) {
+                            # The folder was fully listed on this connection and the file is not in it
+                            # (e.g. deleted after the index was made). Retrying cannot help, so skip it.
+                            $status = 'NotOnPhone'
                         } else {
                             $status = 'Failed'
                             Write-Log "  $label not found on the phone" 'Warn'
@@ -338,6 +352,9 @@ function Invoke-IPhoneCopy {
                 if ($status -eq 'Ok') {
                     $result.Copied++; $bytesDone += $f.Size; $bytesCopied += $f.Size
                     Write-Log ("[{0}/{1}] OK {2} ({3})" -f $i, $plan.Count, $label, (Format-Size $f.Size)) 'Ok'
+                } elseif ($status -eq 'NotOnPhone') {
+                    $notOnPhone.Add($label); $bytesDone += $f.Size
+                    Write-Log ("[{0}/{1}] NOT ON PHONE {2} - it is in the index but no longer on the phone, skipped" -f $i, $plan.Count, $label) 'Warn'
                 } else {
                     $failed.Add($label)
                     Write-Log ("[{0}/{1}] FAILED {2} after {3} attempts" -f $i, $plan.Count, $label, $MaxRetries) 'Error'
@@ -352,9 +369,11 @@ function Invoke-IPhoneCopy {
         Set-KeepAwake $false
         $result.Elapsed = $timer.Elapsed
         $result.Failed = $failed.ToArray()
+        $result.NotOnPhone = $notOnPhone.ToArray()
         Write-Log "==================== SUMMARY ====================" 'Title'
         if ($result.Stopped) { Write-Log "Stopped. Run it again to continue where it left off." 'Warn' }
         Write-Log ("Copied now: {0}   Already there: {1}   Failed: {2}   Time: {3:hh\:mm\:ss}" -f $result.Copied, $result.Skipped, $failed.Count, $result.Elapsed) 'Title'
+        if ($notOnPhone.Count -gt 0) { Write-Log ("No longer on the phone (skipped): {0}. Generate a new index to refresh the list." -f $notOnPhone.Count) 'Warn' }
         $failFile = Join-Path $Destination 'iphone-copy-failed.txt'
         if ($failed.Count -gt 0) {
             $failed | Set-Content -LiteralPath $failFile -Encoding UTF8

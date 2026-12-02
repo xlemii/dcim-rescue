@@ -18,7 +18,8 @@ iphone-copy-failed.txt
 *.aae
 !docs/*.png
 
-# Local indexes and scan progress
-/*.json
+# Indexes now live in %APPDATA%\DCIMRescue\indexes. These cover files that older
+# builds wrote to the project folder (they list every photo name).
+/*_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]*.json
 /.dcim-index-*.tmp
-/DCIMRescue.scan-progress.json.*
+/DCIMRescue.scan-progress.json*

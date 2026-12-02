@@ -42,7 +42,7 @@ function Get-IPhoneFileList([switch]$RequireComplete, $ResumeCheckpoint = $null,
     & $script:RealScan -RequireComplete:$RequireComplete -ResumeCheckpoint $ResumeCheckpoint -OnCheckpoint $OnCheckpoint
 }
 function Set-KeepAwake([bool]$On) { $script:Awake = $On }
-function Wait-Seconds([int]$Seconds) { $script:RetryWaits++ }
+function Wait-Seconds([int]$Seconds) { $script:RetryWaits++; if ($script:ReconnectOnWait) { $script:DeviceReady = $true } }
 function Get-IPhoneState {
     $script:DiscoveryCalls++
     if ($script:ForbidDiscovery) { throw 'Unexpected device access with a loaded index.' }
@@ -66,7 +66,7 @@ function New-FakeFile([string]$Name, $Size) {
         if ($Property -eq 'System.FileName') { return $this.Name }
         if ($Property -eq 'System.Size') {
             if ($this.StopOnSize) { $script:StopRequested = $true }
-            if ($this.DisconnectOnSize) { $script:DeviceReady = $false }
+            if ($this.DisconnectOnSize) { $script:DeviceReady = $false; $this.DisconnectOnSize = $false }
             return $this.Size
         }
     }
@@ -89,7 +89,7 @@ function Reset-Fixture {
     $script:Scans = 0; $script:Copies = 0; $script:RetryWaits = 0; $script:DiscoveryCalls = 0
     $script:EtaTestDelay = 0
     $script:StopRequested = $false; $script:StopAfterTransfer = $false; $script:FailTransfers = 0
-    $script:ForbidDiscovery = $false; $script:DeviceReady = $true; $script:CancelWhenTemp = $false
+    $script:ForbidDiscovery = $false; $script:DeviceReady = $true; $script:CancelWhenTemp = $false; $script:ReconnectOnWait = $false
     $script:LastDeviceName = $null
     $script:State = [hashtable]::Synchronized(@{ Index = $null })
     $script:Logs = New-Object 'System.Collections.Generic.List[string]'
@@ -103,6 +103,11 @@ function Reset-Fixture {
 }
 function Invoke-TestTask([string]$Mode, [switch]$FreshScan) {
     Invoke-IndexedTask -Mode $Mode -State $script:State -IndexDirectory $script:IndexDirectory -Destination $script:Destination -MaxRetries 3 -Log $script:LogCallback -ShouldStop $script:StopCallback -FreshScan:$FreshScan
+}
+function Get-SavedIndexPath {
+    $saved = @(Get-ChildItem -LiteralPath $script:IndexDirectory -Filter '*.json' | Where-Object Name -ne 'DCIMRescue.scan-progress.json')
+    Assert ($saved.Count -eq 1) 'Expected exactly one saved index.'
+    $saved[0].FullName
 }
 function Assert-NoPublishedIndex {
     Assert (@(Get-ChildItem -LiteralPath $script:IndexDirectory -Force | Where-Object Name -ne 'DCIMRescue.scan-progress.json').Count -eq 0) 'Failed/cancelled scan left a full index or temporary/lock file.'
@@ -163,18 +168,26 @@ Test-Case 'Inaccessible folder rejects a partial scan' {
     Assert-Throws { Invoke-TestTask Generate }
     Assert-NoPublishedIndex
 }
-Test-Case 'Enumeration error, null enumeration, missing size and disconnect reject scans' {
-    foreach ($failure in @('Throw', 'Null', 'Size', 'Disconnect')) {
+Test-Case 'Enumeration error, null enumeration and missing size reject scans' {
+    foreach ($failure in @('Throw', 'Null', 'Size')) {
         Reset-Fixture
         switch ($failure) {
             Throw { $script:FakeSub.FailRead = $true }
             Null { $script:FakeSub.NullRead = $true }
             Size { $script:FakeSub.Entries[-1].Size = $null }
-            Disconnect { $script:FakeSub.Entries[-1].DisconnectOnSize = $true }
         }
         Assert-Throws { Invoke-TestTask Generate }
         Assert-NoPublishedIndex
     }
+}
+Test-Case 'Disconnect during a folder waits for the phone and rescans that folder' {
+    Reset-Fixture
+    $script:FakeSub.Entries[-1].DisconnectOnSize = $true
+    $script:ReconnectOnWait = $true
+    $result = Invoke-TestTask Generate
+    Assert (-not $result.Stopped -and $result.Total -eq 3 -and $result.TotalBytes -eq 12) 'Rescan after reconnect gave a wrong index.'
+    Assert ($script:FakeSub.Reads -eq 2 -and $script:RetryWaits -ge 1) 'Folder was not read again after the phone came back.'
+    Assert ($script:State.Index.Data.FileCount -eq 3) 'Interrupted folder was saved twice or not at all.'
 }
 Test-Case 'Failed and cancelled regeneration preserve the previous active index' {
     Reset-Fixture; $null = Invoke-TestTask Generate
@@ -235,21 +248,33 @@ Test-Case 'Corrupt JSON, unsupported schema and invalid metadata are rejected' {
         Assert-Throws { Import-PersistentIndex $badPath }
     }
 }
-Test-Case 'Copy without an index scans and saves before copying; second copy skips completed files' {
+Test-Case 'Copy without an index scans fresh every time and never keeps a stale snapshot active' {
     Reset-Fixture
     $result = Invoke-TestTask Copy
     Assert ($result.Copied -eq 3 -and $result.Failed.Count -eq 0) 'Initial copy failed.'
-    Assert ($script:Scans -eq 1 -and (Test-Path -LiteralPath $script:State.Index.Path)) 'Copy did not save its index.'
-    $script:ForbidDiscovery = $true
+    Assert ($script:Scans -eq 1 -and (Test-Path -LiteralPath (Get-SavedIndexPath))) 'Copy did not save its index.'
+    Assert ($null -eq $script:State.Index) 'An automatic scan became the active index.'
+    # A photo taken after the first copy must be picked up by the next copy.
+    $script:FakeSub.Entries += New-FakeFile 'IMG_0004.HEIC' 6
     $result = Invoke-TestTask Copy
-    Assert ($result.Skipped -eq 3 -and $script:Scans -eq 1 -and $script:Copies -eq 3) 'Completed files did not skip without phone access.'
+    Assert ($script:Scans -eq 2 -and $result.Skipped -eq 3 -and $result.Copied -eq 1) 'Second copy missed the new photo.'
+    Assert (-not (($script:Logs -join '|') -match 'Using saved index')) 'Fresh scan was reported as a saved snapshot.'
+}
+Test-Case 'Generated index is reused and files deleted from the phone are skipped without retries' {
+    Reset-Fixture; $null = Invoke-TestTask Generate
+    $script:FakeSub.Entries = @($script:FakeSub.Entries[0], $script:FakeSub.Entries[1])
+    $result = Invoke-TestTask Copy
+    Assert ($script:Scans -eq 1) 'Active index was not reused.'
+    Assert ($result.Copied -eq 2 -and $result.Failed.Count -eq 0 -and $result.NotOnPhone.Count -eq 1) 'Deleted file was not reported as gone.'
+    Assert ($script:RetryWaits -eq 0) 'Deleted file was retried.'
     Assert (($script:Logs -join '|') -match 'Photos added or changed later') 'Snapshot warning missing.'
 }
 Test-Case 'Check without an index scans and saves, then loaded checks need no phone' {
     Reset-Fixture
     $result = Invoke-TestTask Verify
     Assert ($result.Missing.Count -eq 3 -and $script:Copies -eq 0) 'Verify copied or missed absent files.'
-    $script:State.Index = Import-PersistentIndex $script:State.Index.Path
+    Assert ($null -eq $script:State.Index) 'An automatic scan became the active index.'
+    $script:State.Index = Import-PersistentIndex (Get-SavedIndexPath)
     $script:ForbidDiscovery = $true
     New-Item -ItemType Directory -Path (Join-Path $script:Destination '202612_a') -Force | Out-Null
     [IO.File]::WriteAllBytes((Join-Path $script:Destination '202612_a\IMG_0001.JPG'), (New-Object byte[] 3))
@@ -259,7 +284,8 @@ Test-Case 'Check without an index scans and saves, then loaded checks need no ph
     Assert ($script:Scans -eq 1) 'Loaded check rescanned.'
 }
 Test-Case 'Stop during copy retains the index and next copy resumes without a full scan' {
-    Reset-Fixture; $script:StopAfterTransfer = $true
+    Reset-Fixture; $null = Invoke-TestTask Generate
+    $script:StopAfterTransfer = $true
     $first = Invoke-TestTask Copy
     $saved = $script:State.Index
     Assert ($first.Stopped -and $null -ne $saved) 'Stopped copy lost index.'
