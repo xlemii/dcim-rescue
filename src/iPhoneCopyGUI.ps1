@@ -8,6 +8,9 @@ Add-Type -AssemblyName System.Drawing
 
 $corePath = Join-Path $PSScriptRoot 'iPhoneCopy.Core.ps1'
 . $corePath   # on the UI thread only used for the quick "is the phone connected?" check
+$indexPath = Join-Path $PSScriptRoot 'iPhoneCopy.Index.ps1'
+. $indexPath
+$projectRoot = Split-Path -Parent $PSScriptRoot
 
 # ---------------------------------------------------------------- settings
 
@@ -32,9 +35,11 @@ $sync = [hashtable]::Synchronized(@{
     Stop     = $false
     Result   = $null
     Mode     = $null
+    Index    = $null   # retained across workers; only Generate, Load and Clear replace it
 })
 $script:worker = $null
 $script:deviceStatus = $null
+$script:displayedIndex = $null
 
 # ---------------------------------------------------------------- window
 
@@ -51,8 +56,8 @@ $logColors = @{ Info = $C.Muted; Ok = $C.Green; Warn = $C.Orange; Error = $C.Red
 
 $form = New-Object Windows.Forms.Form
 $form.Text = 'DCIM Rescue'
-$form.ClientSize = New-Object Drawing.Size(760, 600)
-$form.MinimumSize = New-Object Drawing.Size(720, 560)
+$form.ClientSize = New-Object Drawing.Size(760, 760)
+$form.MinimumSize = New-Object Drawing.Size(720, 720)
 $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object Drawing.Font('Segoe UI', 9.5)
 $form.BackColor = [Drawing.Color]::White
@@ -101,29 +106,49 @@ $chkOpen = Add-Control (New-Object Windows.Forms.CheckBox) 214 227 260 24
 $chkOpen.Text = 'Open the folder when finished'
 $chkOpen.Checked = $true
 
-# 3. actions
-$btnCopy = Add-Control (New-Object Windows.Forms.Button) 20 262 180 42
+# 3. persistent index
+$grpIndex = Add-Control (New-Object Windows.Forms.GroupBox) 20 262 720 150 $form 'Top, Left, Right'
+$grpIndex.Text = '3. Persistent Index'
+$btnGenerateIndex = Add-Control (New-Object Windows.Forms.Button) 16 24 150 30 $grpIndex
+$btnGenerateIndex.Text = 'Generate Index'
+$btnLoadIndex = Add-Control (New-Object Windows.Forms.Button) 176 24 130 30 $grpIndex
+$btnLoadIndex.Text = 'Load Index'
+$btnClearIndex = Add-Control (New-Object Windows.Forms.Button) 316 24 130 30 $grpIndex
+$btnClearIndex.Text = 'Clear Index'
+$btnClearIndex.Enabled = $false
+$lblScanCheckpoint = Add-Control (New-Object Windows.Forms.Label) 460 22 244 36 $grpIndex 'Top, Left, Right'
+$lblScanCheckpoint.ForeColor = $C.Muted
+$lblIndexFile = Add-Control (New-Object Windows.Forms.Label) 16 62 688 20 $grpIndex 'Top, Left, Right'
+$lblIndexFile.Text = 'No index loaded. The next copy/check will scan and save an index.'
+$lblIndexFile.AutoEllipsis = $true
+$lblIndexInfo = Add-Control (New-Object Windows.Forms.Label) 16 85 688 20 $grpIndex 'Top, Left, Right'
+$lblIndexInfo.AutoEllipsis = $true
+$lblIndexWarning = Add-Control (New-Object Windows.Forms.Label) 16 109 688 36 $grpIndex 'Top, Left, Right'
+$lblIndexWarning.ForeColor = $C.Orange
+
+# 4. actions
+$btnCopy = Add-Control (New-Object Windows.Forms.Button) 20 422 180 42
 $btnCopy.Text = 'Start copying'
 $btnCopy.Font = New-Object Drawing.Font('Segoe UI Semibold', 10.5)
 $btnCopy.BackColor = $C.Accent
 $btnCopy.ForeColor = [Drawing.Color]::White
 $btnCopy.FlatStyle = 'Flat'
 $btnCopy.FlatAppearance.BorderSize = 0
-$btnVerify = Add-Control (New-Object Windows.Forms.Button) 210 262 150 42
+$btnVerify = Add-Control (New-Object Windows.Forms.Button) 210 422 150 42
 $btnVerify.Text = 'Check the copy'
-$btnStop = Add-Control (New-Object Windows.Forms.Button) 370 262 100 42
+$btnStop = Add-Control (New-Object Windows.Forms.Button) 370 422 100 42
 $btnStop.Text = 'Stop'
 $btnStop.Enabled = $false
-$btnOpen = Add-Control (New-Object Windows.Forms.Button) 600 262 140 42 $form 'Top, Right'
+$btnOpen = Add-Control (New-Object Windows.Forms.Button) 600 422 140 42 $form 'Top, Right'
 $btnOpen.Text = 'Open folder'
 
-$progressBar = Add-Control (New-Object Windows.Forms.ProgressBar) 20 318 720 20 $form 'Top, Left, Right'
+$progressBar = Add-Control (New-Object Windows.Forms.ProgressBar) 20 478 720 20 $form 'Top, Left, Right'
 $progressBar.Maximum = 1000
 $progressBar.MarqueeAnimationSpeed = 30
-$lblStatus = Add-Control (New-Object Windows.Forms.Label) 20 344 720 22 $form 'Top, Left, Right'
+$lblStatus = Add-Control (New-Object Windows.Forms.Label) 20 504 720 22 $form 'Top, Left, Right'
 $lblStatus.Text = 'Ready. Unlock your iPhone, then press "Start copying".'
 
-$rtbLog = Add-Control (New-Object Windows.Forms.RichTextBox) 20 372 720 212 $form 'Top, Bottom, Left, Right'
+$rtbLog = Add-Control (New-Object Windows.Forms.RichTextBox) 20 532 720 212 $form 'Top, Bottom, Left, Right'
 $rtbLog.ReadOnly = $true
 $rtbLog.BackColor = $C.LogBg
 $rtbLog.BorderStyle = 'FixedSingle'
@@ -132,7 +157,10 @@ $rtbLog.HideSelection = $false
 
 $toolTip = New-Object Windows.Forms.ToolTip
 $toolTip.SetToolTip($btnCopy, 'Copies everything that is not in the folder yet. Safe to run again - finished files are skipped.')
-$toolTip.SetToolTip($btnVerify, 'Compares every file on the phone with the folder (name and size). Copies nothing.')
+$toolTip.SetToolTip($btnVerify, 'Compares the current index with the folder (name and size). Scans first if no index is loaded. Copies nothing.')
+$toolTip.SetToolTip($btnGenerateIndex, 'Scans or resumes saved progress. Each complete folder is saved on the PC. A full JSON index is published only after the scan finishes.')
+$toolTip.SetToolTip($btnLoadIndex, 'Choose a saved JSON index. You are responsible for selecting the correct phone/library.')
+$toolTip.SetToolTip($btnClearIndex, 'Clears the active index only. Saved JSON files are kept.')
 $toolTip.SetToolTip($numRetries, 'How many times to retry a file that fails (e.g. the phone locked or the cable wiggled).')
 
 $txtDest.Text = if ($settings -and $settings.Destination) { $settings.Destination } else { Join-Path ([Environment]::GetFolderPath('MyPictures')) 'iPhone' }
@@ -159,23 +187,101 @@ function Update-DeviceStatus {
 }
 
 function Set-Busy([bool]$Busy) {
-    foreach ($ctl in @($btnCopy, $btnVerify, $btnBrowse, $btnRefresh, $txtDest, $numRetries)) { $ctl.Enabled = -not $Busy }
+    foreach ($ctl in @($btnCopy, $btnVerify, $btnBrowse, $btnRefresh, $txtDest, $numRetries, $btnGenerateIndex, $btnLoadIndex)) { $ctl.Enabled = -not $Busy }
+    $btnClearIndex.Enabled = -not $Busy -and $null -ne $sync.Index
     $btnStop.Enabled = $Busy
     $btnCopy.BackColor = if ($Busy) { [Drawing.Color]::FromArgb(160, 190, 230) } else { $C.Accent }
 }
 
+function Update-IndexStatus {
+    $current = $sync.Index
+    $script:displayedIndex = $current
+    if ($null -eq $current) {
+        $lblIndexFile.Text = 'No index loaded. The next copy/check will scan and save an index.'
+        $lblIndexInfo.Text = ''; $lblIndexWarning.Text = ''
+        $toolTip.SetToolTip($lblIndexFile, '')
+        $toolTip.SetToolTip($lblIndexInfo, '')
+    } else {
+        $lblIndexFile.Text = 'Index: ' + [IO.Path]::GetFileName($current.Path)
+        $toolTip.SetToolTip($lblIndexFile, $current.Path)
+        $created = [DateTimeOffset]::Parse($current.Data.GeneratedAt).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz')
+        $lblIndexInfo.Text = 'Generated: {0}   |   Files: {1:N0}   |   Size: {2}' -f $created, $current.Data.FileCount, (Format-Size $current.Data.TotalBytes)
+        $toolTip.SetToolTip($lblIndexInfo, "$($lblIndexInfo.Text) ($($current.Data.TotalBytes) bytes)")
+        if ($current.Data.ScanStartedAt) {
+            $toolTip.SetToolTip($lblIndexInfo, "$($lblIndexInfo.Text) ($($current.Data.TotalBytes) bytes); scan started: $($current.Data.ScanStartedAt)")
+        }
+        $lblIndexWarning.Text = 'Saved snapshot: later changes may be missing. Resumed scans reuse completed folders; start a fresh scan to refresh all files.'
+    }
+    $btnClearIndex.Enabled = -not $sync.Running -and $null -ne $current
+}
+
+function Update-ScanCheckpointStatus {
+    $path = Get-ScanCheckpointPath $projectRoot
+    $lblScanCheckpoint.Text = if (Test-Path -LiteralPath $path) { "Saved scan found.`nGenerate Index to resume." } else { "Scan progress is saved`nafter each complete folder." }
+    $toolTip.SetToolTip($lblScanCheckpoint, "$path`nProgress is separate from the active index. Resume with the same iPhone.")
+}
+
+function Get-ScanStartChoice {
+    if (-not (Test-Path -LiteralPath (Get-ScanCheckpointPath $projectRoot))) { return 'Fresh' }
+    try { $checkpoint = Import-ScanCheckpoint $projectRoot }
+    catch {
+        $answer = [Windows.Forms.MessageBox]::Show("Can't read saved scan progress:`n$($_.Exception.Message)`n`nStart a new scan and replace this progress file? Existing complete indexes will be kept.", 'DCIM Rescue', 'YesNo', 'Warning')
+        if ($answer -eq 'Yes') { return 'Fresh' }
+        return 'Cancel'
+    }
+    $message = "Saved scan: $($checkpoint.DeviceName)`nStarted: $($checkpoint.StartedAt)`nCompleted folders: $($checkpoint.CompletedFolders.Count) / $($checkpoint.Folders.Count) ($($checkpoint.FileCount) files)`n`nYes: resume, skipping completed folders.`nNo: start fresh and replace saved scan progress.`nCancel: do nothing.`n`nResume only with the same iPhone. Added or changed photos in completed folders are not refreshed."
+    $answer = [Windows.Forms.MessageBox]::Show($message, 'Resume index scan?', 'YesNoCancel', 'Question')
+    if ($answer -eq 'Yes') { return 'Resume' }
+    if ($answer -eq 'No') { return 'Fresh' }
+    'Cancel'
+}
+
+function Get-CopyEtaText($Progress, [hashtable]$Estimate, [double]$NowSeconds) {
+    # Refresh at most every 10 s, and do not repeatedly smooth the same stale progress event.
+    if ($null -ne $Progress.Eta -and -not [object]::ReferenceEquals($Estimate.LastProgress, $Progress)) {
+        $seconds = [math]::Max(0, $Progress.Eta.TotalSeconds)
+        if ($seconds -eq 0 -or $null -eq $Estimate.Seconds) {
+            $Estimate.Seconds = $seconds
+            $Estimate.UpdatedAt = $NowSeconds
+        } elseif ($NowSeconds - $Estimate.UpdatedAt -ge 10) {
+            # A light moving average with a 10% step limit keeps outliers from jolting the display.
+            $limit = [math]::Max(30, $Estimate.Seconds * 0.1)
+            $change = 0.2 * ($seconds - $Estimate.Seconds)
+            $Estimate.Seconds += [math]::Max(-$limit, [math]::Min($limit, $change))
+            $Estimate.UpdatedAt = $NowSeconds
+        }
+    }
+    $Estimate.LastProgress = $Progress
+    if ($null -eq $Estimate.Seconds) { return 'estimating time...' }
+    if ($Estimate.Seconds -le 0) { return 'finishing...' }
+    $minutes = [math]::Ceiling($Estimate.Seconds / 60)
+    if ($minutes -lt 60) { return ('about {0:0} min left' -f $minutes) }
+    'about {0:0} h {1:0} min left' -f [math]::Floor($minutes / 60), ($minutes % 60)
+}
+
 function Start-Worker([string]$Mode) {
+    if ($script:worker) { return }
+    $freshScan = $false
+    if ($Mode -eq 'Generate' -or $null -eq $sync.Index) {
+        $choice = Get-ScanStartChoice
+        if ($choice -eq 'Cancel') { return }
+        $freshScan = $choice -eq 'Fresh'
+    }
     $dest = $txtDest.Text.Trim()
-    if (-not $dest) { [Windows.Forms.MessageBox]::Show('Choose a folder to save the photos to.', 'DCIM Rescue') | Out-Null; return }
-    try { New-Item -ItemType Directory -Path $dest -Force -ErrorAction Stop | Out-Null }
-    catch { [Windows.Forms.MessageBox]::Show("Can't use this folder:`n$($_.Exception.Message)", 'DCIM Rescue', 'OK', 'Error') | Out-Null; return }
+    if ($Mode -ne 'Generate') {
+        if (-not $dest) { [Windows.Forms.MessageBox]::Show('Choose a folder to save the photos to.', 'DCIM Rescue') | Out-Null; return }
+        try { New-Item -ItemType Directory -Path $dest -Force -ErrorAction Stop | Out-Null }
+        catch { [Windows.Forms.MessageBox]::Show("Can't use this folder:`n$($_.Exception.Message)", 'DCIM Rescue', 'OK', 'Error') | Out-Null; return }
+    }
     Save-Settings
 
     $sync.Stop = $false; $sync.Running = $true; $sync.Result = $null; $sync.Progress = $null; $sync.Mode = $Mode
+    $script:etaEstimate = @{ Seconds = $null; UpdatedAt = 0.0; LastProgress = $null }
+    $script:etaClock = [Diagnostics.Stopwatch]::StartNew()
     $rtbLog.Clear()
     Set-Busy $true
     $progressBar.Style = 'Marquee'
-    $lblStatus.Text = 'Connecting to the iPhone...'
+    $lblStatus.Text = if ($Mode -ne 'Generate' -and $sync.Index) { 'Using the loaded index...' } else { 'Connecting to the iPhone...' }
 
     $rs = [runspacefactory]::CreateRunspace()
     $rs.ApartmentState = 'STA'   # Shell.Application COM needs STA
@@ -185,23 +291,20 @@ function Start-Worker([string]$Mode) {
     $ps = [powershell]::Create()
     $ps.Runspace = $rs
     [void]$ps.AddScript({
-        param($CorePath, $Mode, $Destination, $Retries)
+        param($CorePath, $IndexPath, $IndexDirectory, $Mode, $Destination, $Retries, $FreshScan)
         try {
             . $CorePath
+            . $IndexPath
             $log = { param($line, $level) $sync.Queue.Enqueue(@($line, $level)) }
             $progress = { param($p) $sync.Progress = $p }
             $stop = { $sync.Stop }
-            if ($Mode -eq 'Verify') {
-                $sync.Result = Invoke-IPhoneVerify -Destination $Destination -Log $log -Progress $progress -ShouldStop $stop
-            } else {
-                $sync.Result = Invoke-IPhoneCopy -Destination $Destination -MaxRetries $Retries -Log $log -Progress $progress -ShouldStop $stop
-            }
+            $sync.Result = Invoke-IndexedTask -Mode $Mode -State $sync -IndexDirectory $IndexDirectory -Destination $Destination -MaxRetries $Retries -Log $log -Progress $progress -ShouldStop $stop -FreshScan:$FreshScan
         } catch {
             $sync.Queue.Enqueue(@("Unexpected error: $($_.Exception.Message)", 'Error'))
         } finally {
             $sync.Running = $false
         }
-    }).AddArgument($corePath).AddArgument($Mode).AddArgument($dest).AddArgument([int]$numRetries.Value)
+    }).AddArgument($corePath).AddArgument($indexPath).AddArgument($projectRoot).AddArgument($Mode).AddArgument($dest).AddArgument([int]$numRetries.Value).AddArgument($freshScan)
     $script:worker = @{ PS = $ps; RS = $rs; Handle = $ps.BeginInvoke() }
 }
 
@@ -212,18 +315,26 @@ function Complete-Worker {
     $script:worker.PS.Dispose(); $script:worker.RS.Dispose()
     $script:worker = $null
     Set-Busy $false
+    Update-IndexStatus
+    Update-ScanCheckpointStatus
     $progressBar.Style = 'Continuous'
 
     $r = @($sync.Result)[-1]
     $dest = $txtDest.Text.Trim()
     if (-not $r) { $lblStatus.Text = 'Stopped because of an error - see the log below.'; return }
-    if ($r.Stopped) { $lblStatus.Text = 'Stopped. Press "Start copying" to continue where it left off.'; return }
+    if ($r.Stopped) { $lblStatus.Text = 'Stopped. Completed scan folders and any loaded index are kept. Generate Index to resume.'; return }
+
+    if ($sync.Mode -eq 'Generate') {
+        $progressBar.Value = 1000
+        $lblStatus.Text = "Index saved and loaded: $($r.Total) files ($(Format-Size $r.TotalBytes)). No files copied."
+        return
+    }
 
     if ($sync.Mode -eq 'Copy') {
         $progressBar.Value = 1000
         if ($r.Failed.Count -eq 0) {
             $lblStatus.Text = "Done! All $($r.Total) files are in the folder ($(Format-Size $r.TotalBytes))."
-            [Windows.Forms.MessageBox]::Show("Done!`n`nFiles on the phone: $($r.Total) ($(Format-Size $r.TotalBytes))`nCopied now: $($r.Copied)`nAlready there: $($r.Skipped)`nFailed: 0", 'DCIM Rescue', 'OK', 'Information') | Out-Null
+            [Windows.Forms.MessageBox]::Show("Done!`n`nFiles in the index: $($r.Total) ($(Format-Size $r.TotalBytes))`nCopied now: $($r.Copied)`nAlready there: $($r.Skipped)`nFailed: 0", 'DCIM Rescue', 'OK', 'Information') | Out-Null
         } else {
             $lblStatus.Text = "$($r.Failed.Count) files failed. Press ""Start copying"" again - only missing files will be copied."
             [Windows.Forms.MessageBox]::Show("$($r.Failed.Count) files could not be copied even after retries.`n`nMake sure the phone stays unlocked and press ""Start copying"" again - only the missing files will be copied.", 'DCIM Rescue', 'OK', 'Warning') | Out-Null
@@ -233,8 +344,8 @@ function Complete-Worker {
         $bad = $r.Missing.Count + $r.WrongSize.Count
         $progressBar.Value = 1000
         if ($bad -eq 0) {
-            $lblStatus.Text = "Everything matches: all $($r.Total) files from the phone are in the folder."
-            [Windows.Forms.MessageBox]::Show("Everything matches!`n`nAll $($r.Total) files from the phone ($(Format-Size $r.TotalBytes)) are in the folder with the correct size.", 'DCIM Rescue', 'OK', 'Information') | Out-Null
+            $lblStatus.Text = "Everything matches: all $($r.Total) indexed files are in the folder."
+            [Windows.Forms.MessageBox]::Show("Everything in the index matches!`n`nAll $($r.Total) indexed files ($(Format-Size $r.TotalBytes)) are in the folder with the correct size.`n`nPhotos added or changed after index generation are not checked.", 'DCIM Rescue', 'OK', 'Information') | Out-Null
         } else {
             $lblStatus.Text = "$bad files are missing or incomplete. Press ""Start copying"" to fix them."
             [Windows.Forms.MessageBox]::Show("$($r.Missing.Count) files are missing and $($r.WrongSize.Count) are incomplete.`n`nPress ""Start copying"" - it will copy only those.", 'DCIM Rescue', 'OK', 'Warning') | Out-Null
@@ -256,6 +367,34 @@ $btnBrowse.Add_Click({
 
 $btnCopy.Add_Click({ Start-Worker 'Copy' })
 $btnVerify.Add_Click({ Start-Worker 'Verify' })
+$btnGenerateIndex.Add_Click({ Start-Worker 'Generate' })
+
+$btnLoadIndex.Add_Click({
+    $dlg = New-Object Windows.Forms.OpenFileDialog
+    $dlg.Title = 'Load a DCIM Rescue index'
+    $dlg.Filter = 'DCIM Rescue index (*.json)|*.json|All files (*.*)|*.*'
+    $dlg.InitialDirectory = $projectRoot
+    $dlg.CheckFileExists = $true
+    $dlg.Multiselect = $false
+    try {
+        if ($dlg.ShowDialog($form) -eq 'OK') {
+            $loaded = Import-PersistentIndex $dlg.FileName
+            $sync.Index = $loaded
+            Update-IndexStatus
+            $lblStatus.Text = 'Index loaded. Copy and check will use this saved snapshot.'
+            Add-LogLine "Loaded index: $($loaded.Path)" 'Ok'
+            Add-LogLine 'Later changes may be missing, especially in folders reused by a resumed scan. Select the correct index for your iPhone.' 'Warn'
+        }
+    } catch {
+        [Windows.Forms.MessageBox]::Show("Can't load this index:`n$($_.Exception.Message)", 'DCIM Rescue', 'OK', 'Error') | Out-Null
+    } finally { $dlg.Dispose() }
+})
+
+$btnClearIndex.Add_Click({
+    Clear-PersistentIndex $sync
+    Update-IndexStatus
+    $lblStatus.Text = 'Index cleared. Saved indexes and scan progress are kept; the next copy/check can scan or resume.'
+})
 
 $btnStop.Add_Click({
     $sync.Stop = $true
@@ -273,6 +412,7 @@ $btnOpen.Add_Click({
 $uiTimer = New-Object Windows.Forms.Timer
 $uiTimer.Interval = 250
 $uiTimer.Add_Tick({
+    if (-not [object]::ReferenceEquals($script:displayedIndex, $sync.Index)) { Update-IndexStatus }
     $entry = $null; $n = 0
     while ($n -lt 400 -and $sync.Queue.TryDequeue([ref]$entry)) { Add-LogLine $entry[0] $entry[1]; $n++ }
     if ($n -gt 0) { $rtbLog.ScrollToCaret() }
@@ -287,7 +427,7 @@ $uiTimer.Add_Tick({
             'Copy' {
                 $progressBar.Style = 'Continuous'
                 if ($p.TotalBytes -gt 0) { $progressBar.Value = [int][math]::Min(1000, 1000 * $p.BytesDone / $p.TotalBytes) }
-                $eta = if ($p.Eta) { 'about ' + $p.Eta.ToString('hh\:mm\:ss') + ' left' } else { 'estimating time...' }
+                $eta = Get-CopyEtaText $p $script:etaEstimate $script:etaClock.Elapsed.TotalSeconds
                 $lblStatus.Text = "{0} / {1} files   |   {2} of {3}   |   {4:N1} MB/s   |   {5}" -f $p.Index, $p.Total, (Format-Size $p.BytesDone), (Format-Size $p.TotalBytes), ($p.Speed / 1MB), $eta
             }
             'Verify' {
@@ -310,13 +450,14 @@ $form.Add_Shown({ Update-DeviceStatus; $uiTimer.Start(); $deviceTimer.Start() })
 $form.Add_FormClosing({
     param($s, $e)
     if ($script:worker) {
-        $answer = [Windows.Forms.MessageBox]::Show("Copying is still running. Stop it and close?`n`nYou can continue later - finished files are skipped.", 'DCIM Rescue', 'YesNo', 'Question')
+        $answer = [Windows.Forms.MessageBox]::Show("A task is still running. Stop it and close?`n`nCompleted scan folders are saved for resume. The current unfinished folder will be scanned again. Saved indexes and finished copies are kept.", 'DCIM Rescue', 'YesNo', 'Question')
         if ($answer -ne 'Yes') { $e.Cancel = $true; return }
         $sync.Stop = $true
     }
     Save-Settings
 })
 
+Update-ScanCheckpointStatus
 [void]$form.ShowDialog()
 $uiTimer.Stop(); $deviceTimer.Stop()
 $form.Dispose()

@@ -17,3 +17,8 @@ iphone-copy-failed.txt
 *.AAE
 *.aae
 !docs/*.png
+
+# Local indexes and scan progress
+/*.json
+/.dcim-index-*.tmp
+/DCIMRescue.scan-progress.json.*
