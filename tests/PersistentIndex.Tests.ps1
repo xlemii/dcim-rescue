@@ -1,8 +1,10 @@
 # Offline regression tests. Loads function definitions only, never Shell.Application.
 param(
     [string]$SourceDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src'),
-    [string]$WorkDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('DCIMRescueTests-' + [guid]::NewGuid().ToString('N')))
+    [string]$WorkDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('DCIMRescueTests-' + [guid]::NewGuid().ToString('N'))),
+    [switch]$KeepWorkDirectory
 )
+$autoWorkDirectory = -not $PSBoundParameters.ContainsKey('WorkDirectory')
 $ErrorActionPreference = 'Stop'
 $SourceDirectory = (Get-Item -LiteralPath $SourceDirectory).FullName
 New-Item -ItemType Directory -Path $WorkDirectory -Force | Out-Null
@@ -576,4 +578,10 @@ Test-Case 'Copy progress retains measured speed when later files are already pre
 }
 
 $script:TestResults | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $WorkDirectory 'results.json') -Encoding UTF8
+# The default work folder is removed after a successful run; failures stop earlier and keep it
+# for inspection. A folder passed with -WorkDirectory, or -KeepWorkDirectory, is always kept.
+if ($autoWorkDirectory -and -not $KeepWorkDirectory) {
+    Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    $WorkDirectory = '(removed)'
+}
 Write-Host ("{0} tests passed under PowerShell {1}. Fixtures/report: {2}" -f $script:TestsPassed, $PSVersionTable.PSVersion, $WorkDirectory)
