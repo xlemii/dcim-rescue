@@ -100,11 +100,33 @@ missing/incomplete files and reads the relevant phone folders on demand. The exi
 checks, skip-completed-files behavior, retries and reconnection logic remain in use.
 The BAT launcher and command-line entry point are unchanged; manual index controls are in the GUI.
 
+#### Copy performance and remaining time
+
+With a loaded index, copying reuses phone folder references within the current run and tries
+to locate each source file by its saved name. If the driver does not support direct lookup,
+the app falls back to reading the current folder once. Failed attempts discard those references
+before reconnecting and retrying. Existing version 1 JSON indexes work without conversion
+or a new scan.
+
+Small files no longer incur a mandatory 250 ms wait before their first completion check.
+Checks run immediately, then at short intervals for quick transfers and longer intervals for
+longer transfers. Exact-size and unlocked-file checks remain in place; unknown-size files
+still need three seconds without growth.
+
+**Real-device testing showed a substantial speedup when copying a large photo library.**
+These optimizations are especially useful for libraries with tens of thousands of files in
+total and hundreds or even thousands of files per folder. The improvement varies by phone
+and driver; drivers that require folder enumeration can still pause when opening a new folder.
+
+The remaining-time display uses a simple smoothed estimate in approximate minutes. Skipping
+existing files no longer resets the estimate, and brief speed changes cause smaller updates.
+
 The offline regression tests use simulated phone objects and temporary local files; they do
 not enumerate a real phone or call its transfer API:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -STA -File tests\PersistentIndex.Tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -STA -File tests\CopyPerformance.Tests.ps1
 ```
 
 Recommended iPhone settings for large transfers:

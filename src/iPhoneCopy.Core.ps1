@@ -191,6 +191,41 @@ function Get-IPhoneFileList([switch]$RequireComplete, $ResumeCheckpoint = $null,
 
 # ---------------------------------------------------------------- copying
 
+function Get-IPhoneCopyItem([hashtable]$Cache, [string]$FolderName, [string]$FileName) {
+    # Live Shell objects belong to one copy run/connection, never to the saved JSON.
+    if (-not $Cache.ContainsKey('Folders')) {
+        $root = Wait-IPhoneRoot
+        if (-not $root -or (Test-Stop)) { return $null }
+        $folders = @{}
+        foreach ($entry in @($root.Items())) {
+            if (Test-Stop) { return $null }
+            if ($entry.IsFolder) { $folders[[string]$entry.Name] = $entry }
+        }
+        $Cache.Folders = $folders
+    }
+    if ($Cache.FolderName -ne $FolderName) {
+        $entry = $Cache.Folders[$FolderName]
+        if (-not $entry) { return $null }
+        Write-Log ("Opening phone folder: {0}" -f $FolderName)
+        $Cache.Folder = $entry.GetFolder
+        $Cache.FolderName = $FolderName
+        $Cache.FileIndex = $null
+    }
+    if (-not $Cache.Folder -or (Test-Stop)) { return $null }
+
+    if ($null -eq $Cache.FileIndex) {
+        # Some phone drivers support direct lookup; others require enumeration.
+        # Validate the returned name so display-name/extension settings cannot pick another file.
+        try {
+            $item = $Cache.Folder.ParseName($FileName)
+            if ($item -and -not $item.IsFolder -and (Get-ItemFileName $item) -eq $FileName) { return $item }
+        } catch { }
+        Write-Log ("  Direct file lookup unavailable; reading {0} once for this connection..." -f $FolderName)
+        $Cache.FileIndex = Get-FileIndex $Cache.Folder
+    }
+    $Cache.FileIndex[$FileName]
+}
+
 function Copy-IPhoneItem($Item, [string]$DestDir, [string]$Target, [uint64]$Expected, [int]$StallSeconds) {
     # Returns 'Ok', 'Failed' or 'Stopped'
     if (Test-Path -LiteralPath $Target) { Remove-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue }
@@ -201,22 +236,25 @@ function Copy-IPhoneItem($Item, [string]$DestDir, [string]$Target, [uint64]$Expe
     $appearTimeout = 60 + [math]::Ceiling($Expected / 1MB)
     $sinceStart = [Diagnostics.Stopwatch]::StartNew()
     $sinceChange = [Diagnostics.Stopwatch]::StartNew()
-    $lastSize = -1; $stable = 0
+    $lastSize = -1
     while ($true) {
         if (Test-Stop) { return 'Stopped' }
-        Start-Sleep -Milliseconds 250
         if (Test-Path -LiteralPath $Target) {
             $len = (Get-Item -LiteralPath $Target).Length
-            if ($len -ne $lastSize) { $lastSize = $len; $sinceChange.Restart(); $stable = 0 } else { $stable++ }
+            if ($len -ne $lastSize) { $lastSize = $len; $sinceChange.Restart() }
             if ($Expected -gt 0) {
                 if ($len -eq $Expected -and (Test-FileUnlocked $Target)) { return 'Ok' }
-            } elseif ($len -gt 0 -and $stable -ge 12 -and (Test-FileUnlocked $Target)) {
+            } elseif ($len -gt 0 -and $sinceChange.Elapsed.TotalSeconds -ge 3 -and (Test-FileUnlocked $Target)) {
                 return 'Ok'   # size unknown: done once it stopped growing for 3 s
             }
             if ($sinceChange.Elapsed.TotalSeconds -gt $StallSeconds) { return 'Failed' }
         } elseif ($sinceStart.Elapsed.TotalSeconds -gt $appearTimeout) {
             return 'Failed'
         }
+        # Check immediately, then frequently for short transfers. Long transfers retain
+        # the original interval. Unknown-size files still need three real seconds of stability.
+        $pollMs = if ($sinceStart.Elapsed.TotalSeconds -lt 1) { 25 } elseif ($sinceStart.Elapsed.TotalSeconds -lt 5) { 100 } else { 250 }
+        Start-Sleep -Milliseconds $pollMs
     }
 }
 
@@ -235,6 +273,7 @@ function Invoke-IPhoneCopy {
     $result = [pscustomobject]@{ Total = 0; TotalBytes = 0.0; Copied = 0; Skipped = 0; Failed = @(); Stopped = $false; Elapsed = [TimeSpan]::Zero }
     $failed = New-Object System.Collections.Generic.List[string]
     $timer = [Diagnostics.Stopwatch]::StartNew()
+    $sourceCache = @{}
     Set-KeepAwake $true
     try {
         if ($PSBoundParameters.ContainsKey('FileList')) { $plan = $FileList }
@@ -251,12 +290,12 @@ function Invoke-IPhoneCopy {
         } catch {}
         if ($ListOnly) { return $result }
 
-        $bytesDone = 0.0; $bytesCopied = 0.0; $i = 0
+        $bytesDone = 0.0; $bytesCopied = 0.0; $i = 0; $speed = 0.0
+        $transferTimer = New-Object Diagnostics.Stopwatch
         foreach ($group in ($plan | Group-Object Folder)) {
             $fn = $group.Name
             $destDir = Join-Path $Destination $fn
             New-Item -ItemType Directory -Path $destDir -Force | Out-Null
-            $index = $null   # built only when something in this folder actually needs copying
 
             foreach ($f in $group.Group) {
                 if (Test-Stop) { $result.Stopped = $true; return $result }
@@ -266,26 +305,33 @@ function Invoke-IPhoneCopy {
 
                 if (Test-AlreadyCopied $target $f.Size) {
                     $result.Skipped++; $bytesDone += $f.Size
-                    Send-Progress 'Copy' $i $plan.Count $bytesDone $result.TotalBytes 0 $label
+                    Send-Progress 'Copy' $i $plan.Count $bytesDone $result.TotalBytes $speed $label
                     continue
                 }
 
                 $status = 'Failed'
                 for ($try = 1; $try -le $MaxRetries; $try++) {
-                    if ($null -eq $index) { $index = Get-FileIndex (Get-IPhoneSubFolder $fn) }
-                    $item = $index[$f.Name]
-                    if ($item) {
-                        try { $status = Copy-IPhoneItem $item $destDir $target $f.Size $StallSeconds }
-                        catch { $status = 'Failed'; Write-Log "  error: $($_.Exception.Message)" 'Error' }
-                    } else {
-                        Write-Log "  $label not found on the phone" 'Warn'
+                    if (Test-Stop) { $status = 'Stopped'; break }
+                    try {
+                        $item = Get-IPhoneCopyItem $sourceCache $fn $f.Name
+                        if (Test-Stop) { $status = 'Stopped'; break }
+                        if ($item) {
+                            $transferTimer.Start()
+                            $status = Copy-IPhoneItem $item $destDir $target $f.Size $StallSeconds
+                        } else {
+                            $status = 'Failed'
+                            Write-Log "  $label not found on the phone" 'Warn'
+                        }
                     }
+                    catch { $status = 'Failed'; Write-Log "  error: $($_.Exception.Message)" 'Error' }
+                    finally { $transferTimer.Stop() }
+                    # Also clear after a final failed attempt, so the next file cannot reuse stale objects.
+                    if ($status -eq 'Failed') { $sourceCache.Clear() }
                     if ($status -ne 'Failed' -or $try -eq $MaxRetries) { break }
 
                     $wait = [math]::Min(5 * $try, 30)
                     Write-Log ("  [{0}/{1}] {2} failed (attempt {3}/{4}), retrying in {5}s" -f $i, $plan.Count, $label, $try, $MaxRetries, $wait) 'Warn'
                     Wait-Seconds $wait
-                    $index = $null   # the phone may have reconnected - look it up again
                 }
 
                 if ($status -eq 'Stopped') { $result.Stopped = $true; return $result }
@@ -296,11 +342,13 @@ function Invoke-IPhoneCopy {
                     $failed.Add($label)
                     Write-Log ("[{0}/{1}] FAILED {2} after {3} attempts" -f $i, $plan.Count, $label, $MaxRetries) 'Error'
                 }
-                $speed = if ($timer.Elapsed.TotalSeconds -gt 0) { $bytesCopied / $timer.Elapsed.TotalSeconds } else { 0 }
+                # Ignore scanning/skipping/folder lookup time and allow a short speed warm-up.
+                $speed = if ($transferTimer.Elapsed.TotalSeconds -ge 10) { $bytesCopied / $transferTimer.Elapsed.TotalSeconds } else { 0 }
                 Send-Progress 'Copy' $i $plan.Count $bytesDone $result.TotalBytes $speed $label
             }
         }
     } finally {
+        $sourceCache.Clear()
         Set-KeepAwake $false
         $result.Elapsed = $timer.Elapsed
         $result.Failed = $failed.ToArray()

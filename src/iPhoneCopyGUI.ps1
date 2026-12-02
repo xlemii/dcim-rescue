@@ -236,6 +236,29 @@ function Get-ScanStartChoice {
     'Cancel'
 }
 
+function Get-CopyEtaText($Progress, [hashtable]$Estimate, [double]$NowSeconds) {
+    # Refresh at most every 10 s, and do not repeatedly smooth the same stale progress event.
+    if ($null -ne $Progress.Eta -and -not [object]::ReferenceEquals($Estimate.LastProgress, $Progress)) {
+        $seconds = [math]::Max(0, $Progress.Eta.TotalSeconds)
+        if ($seconds -eq 0 -or $null -eq $Estimate.Seconds) {
+            $Estimate.Seconds = $seconds
+            $Estimate.UpdatedAt = $NowSeconds
+        } elseif ($NowSeconds - $Estimate.UpdatedAt -ge 10) {
+            # A light moving average with a 10% step limit keeps outliers from jolting the display.
+            $limit = [math]::Max(30, $Estimate.Seconds * 0.1)
+            $change = 0.2 * ($seconds - $Estimate.Seconds)
+            $Estimate.Seconds += [math]::Max(-$limit, [math]::Min($limit, $change))
+            $Estimate.UpdatedAt = $NowSeconds
+        }
+    }
+    $Estimate.LastProgress = $Progress
+    if ($null -eq $Estimate.Seconds) { return 'estimating time...' }
+    if ($Estimate.Seconds -le 0) { return 'finishing...' }
+    $minutes = [math]::Ceiling($Estimate.Seconds / 60)
+    if ($minutes -lt 60) { return ('about {0:0} min left' -f $minutes) }
+    'about {0:0} h {1:0} min left' -f [math]::Floor($minutes / 60), ($minutes % 60)
+}
+
 function Start-Worker([string]$Mode) {
     if ($script:worker) { return }
     $freshScan = $false
@@ -253,6 +276,8 @@ function Start-Worker([string]$Mode) {
     Save-Settings
 
     $sync.Stop = $false; $sync.Running = $true; $sync.Result = $null; $sync.Progress = $null; $sync.Mode = $Mode
+    $script:etaEstimate = @{ Seconds = $null; UpdatedAt = 0.0; LastProgress = $null }
+    $script:etaClock = [Diagnostics.Stopwatch]::StartNew()
     $rtbLog.Clear()
     Set-Busy $true
     $progressBar.Style = 'Marquee'
@@ -402,7 +427,7 @@ $uiTimer.Add_Tick({
             'Copy' {
                 $progressBar.Style = 'Continuous'
                 if ($p.TotalBytes -gt 0) { $progressBar.Value = [int][math]::Min(1000, 1000 * $p.BytesDone / $p.TotalBytes) }
-                $eta = if ($p.Eta) { 'about ' + $p.Eta.ToString('hh\:mm\:ss') + ' left' } else { 'estimating time...' }
+                $eta = Get-CopyEtaText $p $script:etaEstimate $script:etaClock.Elapsed.TotalSeconds
                 $lblStatus.Text = "{0} / {1} files   |   {2} of {3}   |   {4:N1} MB/s   |   {5}" -f $p.Index, $p.Total, (Format-Size $p.BytesDone), (Format-Size $p.TotalBytes), ($p.Speed / 1MB), $eta
             }
             'Verify' {

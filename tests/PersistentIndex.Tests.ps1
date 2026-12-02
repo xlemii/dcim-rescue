@@ -74,6 +74,7 @@ function New-FakeFile([string]$Name, $Size) {
 }
 function Copy-IPhoneItem($Item, [string]$DestDir, [string]$Target, [uint64]$Expected, [int]$StallSeconds) {
     $script:Copies++
+    if ($script:EtaTestDelay -gt 0) { Start-Sleep -Milliseconds $script:EtaTestDelay; $script:EtaTestDelay = 0 }
     if ($script:FailTransfers -gt 0) { $script:FailTransfers--; return 'Failed' }
     Assert ($Expected -le 64) 'Tests must never write large photo fixtures.'
     [IO.File]::WriteAllBytes($Target, (New-Object byte[] ([int]$Expected)))
@@ -86,6 +87,7 @@ function Reset-Fixture {
     $script:Destination = Join-Path $script:CaseRoot 'backup'
     New-Item -ItemType Directory -Path $script:IndexDirectory -Force | Out-Null
     $script:Scans = 0; $script:Copies = 0; $script:RetryWaits = 0; $script:DiscoveryCalls = 0
+    $script:EtaTestDelay = 0
     $script:StopRequested = $false; $script:StopAfterTransfer = $false; $script:FailTransfers = 0
     $script:ForbidDiscovery = $false; $script:DeviceReady = $true; $script:CancelWhenTemp = $false
     $script:LastDeviceName = $null
@@ -488,6 +490,62 @@ Test-Case 'Clear and an early Stop keep the checkpoint on disk' {
     $script:StopRequested = $true
     $result = Invoke-TestTask Generate
     Assert ($result.Stopped -and (Get-FileHash -LiteralPath $path).Hash -eq $hash) 'Clear or early Stop destroyed progress.'
+}
+
+# Read only the ETA formatter from the GUI; never construct/show the real application.
+$tokens = $null; $parseErrors = $null
+$guiAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $SourceDirectory 'iPhoneCopyGUI.ps1'), [ref]$tokens, [ref]$parseErrors)
+$etaFunction = $guiAst.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Get-CopyEtaText' }
+. ([scriptblock]::Create($etaFunction.Extent.Text))
+function New-TestEtaProgress($Seconds) {
+    $eta = if ($null -eq $Seconds) { $null } else { [TimeSpan]::FromSeconds($Seconds) }
+    [pscustomobject]@{ Eta = $eta }
+}
+function New-TestEtaState { @{ Seconds = $null; UpdatedAt = 0.0; LastProgress = $null } }
+
+Test-Case 'ETA retains its value on skipped files or missing speed samples' {
+    $state = New-TestEtaState
+    Assert ((Get-CopyEtaText (New-TestEtaProgress $null) $state 0) -eq 'estimating time...') 'Expected speed warm-up.'
+    $text = Get-CopyEtaText (New-TestEtaProgress 1800) $state 10
+    Assert ($text -eq 'about 30 min left') 'Wrong first estimate.'
+    Assert ((Get-CopyEtaText (New-TestEtaProgress $null) $state 25) -eq $text) 'Skip reset the ETA.'
+}
+Test-Case 'ETA does not jump for rapid updates, outliers or repeated stale events' {
+    $state = New-TestEtaState
+    $null = Get-CopyEtaText (New-TestEtaProgress 3600) $state 10
+    foreach ($second in 11..19) { $null = Get-CopyEtaText (New-TestEtaProgress 36000) $state $second }
+    Assert ($state.Seconds -eq 3600) 'ETA refreshed more often than every ten seconds.'
+    $outlier = New-TestEtaProgress 36000
+    $null = Get-CopyEtaText $outlier $state 20
+    Assert ($state.Seconds -le 3960) 'Large speed fluctuation jolted ETA.'
+    $shown = $state.Seconds
+    $null = Get-CopyEtaText $outlier $state 40
+    Assert ($state.Seconds -eq $shown) 'Stale progress was repeatedly smoothed while a file was transferring.'
+    $null = Get-CopyEtaText (New-TestEtaProgress 60) $state 50
+    Assert ($state.Seconds -ge ($shown * 0.9)) 'Skipping many existing files caused a sudden ETA collapse.'
+}
+Test-Case 'ETA shows approximate minutes, handles more than 24 hours and resets for a new run' {
+    $state = New-TestEtaState
+    Assert ((Get-CopyEtaText (New-TestEtaProgress (27 * 3600 + 120)) $state 10) -eq 'about 27 h 2 min left') 'ETA wrapped at 24 hours.'
+    Assert ((Get-CopyEtaText (New-TestEtaProgress 0) $state 11) -eq 'finishing...') 'Completion did not clear the old estimate.'
+    $state = New-TestEtaState
+    Assert ((Get-CopyEtaText (New-TestEtaProgress $null) $state 0) -eq 'estimating time...') 'A new run kept the previous ETA.'
+}
+Test-Case 'Copy progress retains measured speed when later files are already present' {
+    Reset-Fixture
+    $null = Invoke-TestTask Generate
+    $destFolder = Join-Path $script:Destination '202612_a'
+    New-Item -ItemType Directory -Path $destFolder -Force | Out-Null
+    foreach ($file in $script:FakeSub.Entries | Select-Object -Skip 1) {
+        [IO.File]::WriteAllBytes((Join-Path $destFolder $file.Name), (New-Object byte[] ([int]$file.Size)))
+    }
+    $script:EtaProgress = New-Object 'System.Collections.Generic.List[object]'
+    $script:EtaTestDelay = 10500 # One real timing sample, local mock only; no phone transfer.
+    $result = Invoke-IPhoneCopy -Destination $script:Destination -FileList $script:State.Index.Data.Files -Progress { param($p) $script:EtaProgress.Add($p) }
+    Assert ($result.Copied -eq 1 -and $result.Skipped -eq 2) 'Copy/skip behavior changed.'
+    Assert ($script:EtaProgress.Count -eq 3 -and $script:EtaProgress[0].Speed -gt 0) 'No measured speed after warm-up.'
+    Assert ($script:EtaProgress[1].Speed -eq $script:EtaProgress[0].Speed -and $script:EtaProgress[2].Speed -eq $script:EtaProgress[0].Speed) 'Skipping existing files reset the measured speed.'
+    Assert ($null -ne $script:EtaProgress[1].Eta) 'Skip lost the ETA.'
 }
 
 $script:TestResults | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $WorkDirectory 'results.json') -Encoding UTF8
