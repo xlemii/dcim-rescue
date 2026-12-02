@@ -16,7 +16,22 @@ iphone-copy-failed.txt
 *.mp4
 *.AAE
 *.aae
+*.DNG
+*.dng
+*.GIF
+*.gif
+*.png
 !docs/*.png
+
+# phone folders created when a copy is tested with the repo as destination
+/[0-9][0-9][0-9][0-9][0-9][0-9]_?/
+/[0-9][0-9][0-9]APPLE/
+
+# Windows/editor/local tool files
+Thumbs.db
+desktop.ini
+.vscode/
+.claude/settings.local.json
 
 # Indexes now live in %APPDATA%\DCIMRescue\indexes. These cover files that older
 # builds wrote to the project folder (they list every photo name).
