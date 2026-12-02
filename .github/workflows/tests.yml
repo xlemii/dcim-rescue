@@ -1,0 +1,29 @@
+name: Tests
+
+# Offline regression tests on Windows PowerShell 5.1. They use simulated phone
+# objects and temporary local files only; no device, network or secrets needed.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    name: Offline tests (Windows PowerShell 5.1)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Persistent index tests
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -STA -File tests\PersistentIndex.Tests.ps1
+
+      - name: Copy performance tests
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -STA -File tests\CopyPerformance.Tests.ps1

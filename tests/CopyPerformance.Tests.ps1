@@ -3,8 +3,10 @@ param(
     [string]$SourceDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src'),
     [string]$WorkDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('DCIMRescueCopyTests-' + [guid]::NewGuid().ToString('N'))),
     [string]$LegacyIndexPath,
-    [string]$LegacySourceDirectory
+    [string]$LegacySourceDirectory,
+    [switch]$KeepWorkDirectory
 )
+$autoWorkDirectory = -not $PSBoundParameters.ContainsKey('WorkDirectory')
 $ErrorActionPreference = 'Stop'
 $SourceDirectory = (Get-Item -LiteralPath $SourceDirectory).FullName
 New-Item -ItemType Directory -Path $WorkDirectory -Force | Out-Null
@@ -266,4 +268,10 @@ if ($LegacyIndexPath) {
     }
 }
 $results | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $WorkDirectory 'results.json') -Encoding UTF8
+# The default work folder is removed after a successful run; failures stop earlier and keep it
+# for inspection. A folder passed with -WorkDirectory, or -KeepWorkDirectory, is always kept.
+if ($autoWorkDirectory -and -not $KeepWorkDirectory) {
+    Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    $WorkDirectory = '(removed)'
+}
 Write-Host ("{0} copy performance/compatibility tests passed under PowerShell {1}." -f $results.Count, $PSVersionTable.PSVersion)
