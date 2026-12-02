@@ -224,21 +224,26 @@ function Invoke-IndexedTask {
     )
     $script:LogSink = $Log; $script:ProgressSink = $Progress; $script:StopCheck = $ShouldStop
     $script:LogFile = $null
-    if ($Mode -eq 'Generate' -or $null -eq $State.Index) {
-        $generated = New-PersistentIndex $IndexDirectory -FreshScan:$FreshScan
-        if ($null -eq $generated) { return [pscustomobject]@{ Stopped = $true } }
-        # Commit before copying: Stop, copy errors and worker disposal must not clear the index.
-        $State.Index = $generated
+    $index = $State.Index
+    if ($Mode -eq 'Generate' -or $null -eq $index) {
+        $index = New-PersistentIndex $IndexDirectory -FreshScan:$FreshScan
+        if ($null -eq $index) { return [pscustomobject]@{ Stopped = $true } }
     }
     if ($Mode -eq 'Generate') {
-        return [pscustomobject]@{ Stopped = $false; Total = $State.Index.Data.FileCount; TotalBytes = $State.Index.Data.TotalBytes }
+        # Only an explicit Generate (or Load) makes an index active. A copy/check without a loaded
+        # index uses its fresh scan for this run only, so the next run scans the phone again and
+        # never silently misses photos taken in the meantime.
+        $State.Index = $index
+        return [pscustomobject]@{ Stopped = $false; Total = $index.Data.FileCount; TotalBytes = $index.Data.TotalBytes }
     }
     if (Test-Stop) { return [pscustomobject]@{ Stopped = $true } }
-    $snapshotTime = if ($State.Index.Data.ScanStartedAt) { $State.Index.Data.ScanStartedAt } else { $State.Index.Data.GeneratedAt }
-    Write-Log ("Using saved index: {0} (scan started {1}). Photos added or changed later may be absent or out of date." -f
-        [IO.Path]::GetFileName($State.Index.Path), $snapshotTime) 'Warn'
+    if ($null -ne $State.Index) {
+        $snapshotTime = if ($index.Data.ScanStartedAt) { $index.Data.ScanStartedAt } else { $index.Data.GeneratedAt }
+        Write-Log ("Using saved index: {0} (scan started {1}). Photos added or changed later may be absent or out of date." -f
+            [IO.Path]::GetFileName($index.Path), $snapshotTime) 'Warn'
+    }
     $argsForRun = @{
-        Destination = $Destination; FileList = $State.Index.Data.Files
+        Destination = $Destination; FileList = $index.Data.Files
         Log = $Log; Progress = $Progress; ShouldStop = $ShouldStop
     }
     if ($Mode -eq 'Verify') { Invoke-IPhoneVerify @argsForRun }

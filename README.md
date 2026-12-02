@@ -47,13 +47,14 @@ If any files fail, click **Start copying** again. Only missing or incomplete fil
 
 ### Persistent indexes and resumable scans
 
-- **Generate Index** scans the connected iPhone, saves a complete JSON index directly in the
-  project root and loads it as the active index. It does not copy photos or require a destination.
-- **Load Index** opens a file picker in the project root. Select a completed DCIM Rescue index;
+- **Generate Index** scans the connected iPhone, saves a complete JSON index in
+  `%APPDATA%\DCIMRescue\indexes` and loads it as the active index. It does not copy photos or require a destination.
+- **Load Index** opens a file picker in that folder. Select a completed DCIM Rescue index;
   corrupt or incompatible files are rejected without replacing the current index.
 - **Clear Index** clears only the active index. It never deletes the saved JSON file.
-- **Start copying** and **Check the copy** use the active index. If there is none, they first
-  scan, save and load an index. **Stop** keeps an index that was already saved or loaded.
+- **Start copying** and **Check the copy** use the active index only if you generated or loaded
+  one. Otherwise they scan the phone fresh every time (the scan is still saved and resumable),
+  so photos taken in the meantime are never silently missed. **Stop** keeps a loaded index.
 - The window shows the filename, generation time, file count and total size. Saved indexes
   are snapshots: photos added or changed later may be absent or out of date. Generate a new
   index when needed. Select the correct index yourself; there is no automatic phone matching
@@ -65,12 +66,12 @@ the app does not guess the model. A suffix prevents overwriting an index with th
 The JSON contains a versioned format identifier, device name, generation time with time zone,
 file count, exact total bytes, and every file's `Folder`, `Name` and 64-bit `Size`.
 Cancelled or failed scans do not publish an index or replace an existing one. Saving requires
-write access to the project root; a save failure stops the task before copying/checking.
+write access to that folder; a save failure stops the task before copying/checking.
 
 #### Resume index generation
 
 The scan saves progress after every fully scanned phone folder to
-`DCIMRescue.scan-progress.json` in the project root. **Stop**, closing/restarting the app,
+`DCIMRescue.scan-progress.json` in the same folder. **Stop**, closing/restarting the app,
 or a scan error keeps the last saved checkpoint. The current unfinished folder is scanned
 again on resume; completed folders and their file metadata are reused without rescanning.
 The progress file has a different format from a full index and **Load Index** rejects it.
@@ -91,8 +92,8 @@ the optional scan start time field.
 
 Progress updates replace the checkpoint atomically. If writing progress fails, the previous
 checkpoint is kept and the task stops. A full index is published only after all planned folders
-finish; only then is the progress file removed. Two windows cannot generate an index in this
-project folder at the same time. Temporary files left by a forced process exit are ignored.
+finish; only then is the progress file removed. Two windows cannot generate an index
+at the same time. Temporary files left by a forced process exit are ignored.
 All checkpoint and index writes are on the PC; the phone is only read.
 
 Checking a loaded index only reads the backup on disk. Copying still requires the phone for
@@ -105,7 +106,9 @@ The BAT launcher and command-line entry point are unchanged; manual index contro
 With a loaded index, copying reuses phone folder references within the current run and tries
 to locate each source file by its saved name. If the driver does not support direct lookup,
 the app falls back to reading the current folder once. Failed attempts discard those references
-before reconnecting and retrying. Existing version 1 JSON indexes work without conversion
+before reconnecting and retrying. A file that is in the index but no longer on the phone
+(for example deleted after the scan) is skipped right away instead of being retried, and is
+reported as "no longer on the phone". Existing version 1 JSON indexes work without conversion
 or a new scan.
 
 Small files no longer incur a mandatory 250 ms wait before their first completion check.

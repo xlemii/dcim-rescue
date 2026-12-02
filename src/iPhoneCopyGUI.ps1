@@ -10,7 +10,10 @@ $corePath = Join-Path $PSScriptRoot 'iPhoneCopy.Core.ps1'
 . $corePath   # on the UI thread only used for the quick "is the phone connected?" check
 $indexPath = Join-Path $PSScriptRoot 'iPhoneCopy.Index.ps1'
 . $indexPath
-$projectRoot = Split-Path -Parent $PSScriptRoot
+# Indexes hold every photo file name, so keep them with the settings in the user profile,
+# not in the program folder (which may be read-only or shared).
+$indexDirectory = Join-Path $env:APPDATA 'DCIMRescue\indexes'
+try { New-Item -ItemType Directory -Path $indexDirectory -Force -ErrorAction Stop | Out-Null } catch {}
 
 # ---------------------------------------------------------------- settings
 
@@ -56,8 +59,8 @@ $logColors = @{ Info = $C.Muted; Ok = $C.Green; Warn = $C.Orange; Error = $C.Red
 
 $form = New-Object Windows.Forms.Form
 $form.Text = 'DCIM Rescue'
-$form.ClientSize = New-Object Drawing.Size(760, 760)
-$form.MinimumSize = New-Object Drawing.Size(720, 720)
+$form.ClientSize = New-Object Drawing.Size(760, 700)
+$form.MinimumSize = New-Object Drawing.Size(720, 660)
 $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object Drawing.Font('Segoe UI', 9.5)
 $form.BackColor = [Drawing.Color]::White
@@ -107,48 +110,49 @@ $chkOpen.Text = 'Open the folder when finished'
 $chkOpen.Checked = $true
 
 # 3. persistent index
-$grpIndex = Add-Control (New-Object Windows.Forms.GroupBox) 20 262 720 150 $form 'Top, Left, Right'
+$grpIndex = Add-Control (New-Object Windows.Forms.GroupBox) 20 262 720 120 $form 'Top, Left, Right'
 $grpIndex.Text = '3. Persistent Index'
-$btnGenerateIndex = Add-Control (New-Object Windows.Forms.Button) 16 24 150 30 $grpIndex
+$btnGenerateIndex = Add-Control (New-Object Windows.Forms.Button) 16 22 150 28 $grpIndex
 $btnGenerateIndex.Text = 'Generate Index'
-$btnLoadIndex = Add-Control (New-Object Windows.Forms.Button) 176 24 130 30 $grpIndex
+$btnLoadIndex = Add-Control (New-Object Windows.Forms.Button) 176 22 130 28 $grpIndex
 $btnLoadIndex.Text = 'Load Index'
-$btnClearIndex = Add-Control (New-Object Windows.Forms.Button) 316 24 130 30 $grpIndex
+$btnClearIndex = Add-Control (New-Object Windows.Forms.Button) 316 22 130 28 $grpIndex
 $btnClearIndex.Text = 'Clear Index'
 $btnClearIndex.Enabled = $false
-$lblScanCheckpoint = Add-Control (New-Object Windows.Forms.Label) 460 22 244 36 $grpIndex 'Top, Left, Right'
+$lblScanCheckpoint = Add-Control (New-Object Windows.Forms.Label) 460 18 244 34 $grpIndex 'Top, Left, Right'
 $lblScanCheckpoint.ForeColor = $C.Muted
-$lblIndexFile = Add-Control (New-Object Windows.Forms.Label) 16 62 688 20 $grpIndex 'Top, Left, Right'
-$lblIndexFile.Text = 'No index loaded. The next copy/check will scan and save an index.'
+$lblIndexFile = Add-Control (New-Object Windows.Forms.Label) 16 56 688 20 $grpIndex 'Top, Left, Right'
+$lblIndexFile.Text = 'No index loaded. Copy and check scan the phone fresh every time.'
 $lblIndexFile.AutoEllipsis = $true
-$lblIndexInfo = Add-Control (New-Object Windows.Forms.Label) 16 85 688 20 $grpIndex 'Top, Left, Right'
+$lblIndexInfo = Add-Control (New-Object Windows.Forms.Label) 16 76 688 20 $grpIndex 'Top, Left, Right'
 $lblIndexInfo.AutoEllipsis = $true
-$lblIndexWarning = Add-Control (New-Object Windows.Forms.Label) 16 109 688 36 $grpIndex 'Top, Left, Right'
+$lblIndexWarning = Add-Control (New-Object Windows.Forms.Label) 16 96 688 20 $grpIndex 'Top, Left, Right'
 $lblIndexWarning.ForeColor = $C.Orange
+$lblIndexWarning.AutoEllipsis = $true
 
 # 4. actions
-$btnCopy = Add-Control (New-Object Windows.Forms.Button) 20 422 180 42
+$btnCopy = Add-Control (New-Object Windows.Forms.Button) 20 392 180 42
 $btnCopy.Text = 'Start copying'
 $btnCopy.Font = New-Object Drawing.Font('Segoe UI Semibold', 10.5)
 $btnCopy.BackColor = $C.Accent
 $btnCopy.ForeColor = [Drawing.Color]::White
 $btnCopy.FlatStyle = 'Flat'
 $btnCopy.FlatAppearance.BorderSize = 0
-$btnVerify = Add-Control (New-Object Windows.Forms.Button) 210 422 150 42
+$btnVerify = Add-Control (New-Object Windows.Forms.Button) 210 392 150 42
 $btnVerify.Text = 'Check the copy'
-$btnStop = Add-Control (New-Object Windows.Forms.Button) 370 422 100 42
+$btnStop = Add-Control (New-Object Windows.Forms.Button) 370 392 100 42
 $btnStop.Text = 'Stop'
 $btnStop.Enabled = $false
-$btnOpen = Add-Control (New-Object Windows.Forms.Button) 600 422 140 42 $form 'Top, Right'
+$btnOpen = Add-Control (New-Object Windows.Forms.Button) 600 392 140 42 $form 'Top, Right'
 $btnOpen.Text = 'Open folder'
 
-$progressBar = Add-Control (New-Object Windows.Forms.ProgressBar) 20 478 720 20 $form 'Top, Left, Right'
+$progressBar = Add-Control (New-Object Windows.Forms.ProgressBar) 20 448 720 20 $form 'Top, Left, Right'
 $progressBar.Maximum = 1000
 $progressBar.MarqueeAnimationSpeed = 30
-$lblStatus = Add-Control (New-Object Windows.Forms.Label) 20 504 720 22 $form 'Top, Left, Right'
+$lblStatus = Add-Control (New-Object Windows.Forms.Label) 20 474 720 22 $form 'Top, Left, Right'
 $lblStatus.Text = 'Ready. Unlock your iPhone, then press "Start copying".'
 
-$rtbLog = Add-Control (New-Object Windows.Forms.RichTextBox) 20 532 720 212 $form 'Top, Bottom, Left, Right'
+$rtbLog = Add-Control (New-Object Windows.Forms.RichTextBox) 20 502 720 182 $form 'Top, Bottom, Left, Right'
 $rtbLog.ReadOnly = $true
 $rtbLog.BackColor = $C.LogBg
 $rtbLog.BorderStyle = 'FixedSingle'
@@ -197,7 +201,7 @@ function Update-IndexStatus {
     $current = $sync.Index
     $script:displayedIndex = $current
     if ($null -eq $current) {
-        $lblIndexFile.Text = 'No index loaded. The next copy/check will scan and save an index.'
+        $lblIndexFile.Text = 'No index loaded. Copy and check scan the phone fresh every time.'
         $lblIndexInfo.Text = ''; $lblIndexWarning.Text = ''
         $toolTip.SetToolTip($lblIndexFile, '')
         $toolTip.SetToolTip($lblIndexInfo, '')
@@ -210,20 +214,20 @@ function Update-IndexStatus {
         if ($current.Data.ScanStartedAt) {
             $toolTip.SetToolTip($lblIndexInfo, "$($lblIndexInfo.Text) ($($current.Data.TotalBytes) bytes); scan started: $($current.Data.ScanStartedAt)")
         }
-        $lblIndexWarning.Text = 'Saved snapshot: later changes may be missing. Resumed scans reuse completed folders; start a fresh scan to refresh all files.'
+        $lblIndexWarning.Text = 'Saved snapshot: photos taken later are not included. Clear the index or generate a new one to refresh.'
     }
     $btnClearIndex.Enabled = -not $sync.Running -and $null -ne $current
 }
 
 function Update-ScanCheckpointStatus {
-    $path = Get-ScanCheckpointPath $projectRoot
+    $path = Get-ScanCheckpointPath $indexDirectory
     $lblScanCheckpoint.Text = if (Test-Path -LiteralPath $path) { "Saved scan found.`nGenerate Index to resume." } else { "Scan progress is saved`nafter each complete folder." }
     $toolTip.SetToolTip($lblScanCheckpoint, "$path`nProgress is separate from the active index. Resume with the same iPhone.")
 }
 
 function Get-ScanStartChoice {
-    if (-not (Test-Path -LiteralPath (Get-ScanCheckpointPath $projectRoot))) { return 'Fresh' }
-    try { $checkpoint = Import-ScanCheckpoint $projectRoot }
+    if (-not (Test-Path -LiteralPath (Get-ScanCheckpointPath $indexDirectory))) { return 'Fresh' }
+    try { $checkpoint = Import-ScanCheckpoint $indexDirectory }
     catch {
         $answer = [Windows.Forms.MessageBox]::Show("Can't read saved scan progress:`n$($_.Exception.Message)`n`nStart a new scan and replace this progress file? Existing complete indexes will be kept.", 'DCIM Rescue', 'YesNo', 'Warning')
         if ($answer -eq 'Yes') { return 'Fresh' }
@@ -304,7 +308,7 @@ function Start-Worker([string]$Mode) {
         } finally {
             $sync.Running = $false
         }
-    }).AddArgument($corePath).AddArgument($indexPath).AddArgument($projectRoot).AddArgument($Mode).AddArgument($dest).AddArgument([int]$numRetries.Value).AddArgument($freshScan)
+    }).AddArgument($corePath).AddArgument($indexPath).AddArgument($indexDirectory).AddArgument($Mode).AddArgument($dest).AddArgument([int]$numRetries.Value).AddArgument($freshScan)
     $script:worker = @{ PS = $ps; RS = $rs; Handle = $ps.BeginInvoke() }
 }
 
@@ -333,8 +337,10 @@ function Complete-Worker {
     if ($sync.Mode -eq 'Copy') {
         $progressBar.Value = 1000
         if ($r.Failed.Count -eq 0) {
-            $lblStatus.Text = "Done! All $($r.Total) files are in the folder ($(Format-Size $r.TotalBytes))."
-            [Windows.Forms.MessageBox]::Show("Done!`n`nFiles in the index: $($r.Total) ($(Format-Size $r.TotalBytes))`nCopied now: $($r.Copied)`nAlready there: $($r.Skipped)`nFailed: 0", 'DCIM Rescue', 'OK', 'Information') | Out-Null
+            $gone = @($r.NotOnPhone).Count
+            $goneText = if ($gone) { "`nNo longer on the phone (skipped): $gone" } else { '' }
+            $lblStatus.Text = if ($gone) { "Done! $gone indexed files are no longer on the phone - generate a new index to refresh." } else { "Done! All $($r.Total) files are in the folder ($(Format-Size $r.TotalBytes))." }
+            [Windows.Forms.MessageBox]::Show("Done!`n`nFiles in the list: $($r.Total) ($(Format-Size $r.TotalBytes))`nCopied now: $($r.Copied)`nAlready there: $($r.Skipped)$goneText`nFailed: 0", 'DCIM Rescue', 'OK', 'Information') | Out-Null
         } else {
             $lblStatus.Text = "$($r.Failed.Count) files failed. Press ""Start copying"" again - only missing files will be copied."
             [Windows.Forms.MessageBox]::Show("$($r.Failed.Count) files could not be copied even after retries.`n`nMake sure the phone stays unlocked and press ""Start copying"" again - only the missing files will be copied.", 'DCIM Rescue', 'OK', 'Warning') | Out-Null
@@ -373,7 +379,7 @@ $btnLoadIndex.Add_Click({
     $dlg = New-Object Windows.Forms.OpenFileDialog
     $dlg.Title = 'Load a DCIM Rescue index'
     $dlg.Filter = 'DCIM Rescue index (*.json)|*.json|All files (*.*)|*.*'
-    $dlg.InitialDirectory = $projectRoot
+    $dlg.InitialDirectory = $indexDirectory
     $dlg.CheckFileExists = $true
     $dlg.Multiselect = $false
     try {
