@@ -183,8 +183,31 @@ function Save-ScanCheckpoint([string]$Path, $Data) {
     }
 }
 
-function New-PersistentIndex([string]$Directory, [switch]$FreshScan) {
+function Publish-PersistentIndex([string]$DirectoryPath, $Data, [DateTimeOffset]$Now) {
+    # Writes a validated index as a new JSON file and returns its path, or $null when stopped.
     $tempPath = $null
+    try {
+        $safeName = ($Data.DeviceName -replace '[^\p{L}\p{Nd}_-]', '')
+        if (-not $safeName) { $safeName = 'iPhone' }
+        if ($safeName.Length -gt 60) { $safeName = $safeName.Substring(0, 60) }
+        $base = '{0}_{1:yyyyMMdd_HHmmss}' -f $safeName, $Now
+        $path = Join-Path $DirectoryPath ($base + '.json')
+        if (Test-Path -LiteralPath $path) { $path = Join-Path $DirectoryPath ($base + '_' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.json') }
+        $tempPath = Join-Path $DirectoryPath ('.dcim-index-' + [guid]::NewGuid().ToString('N') + '.tmp')
+        $json = $Data | ConvertTo-Json -Depth 6 -ErrorAction Stop
+        if (Test-Stop) { return $null }
+        [IO.File]::WriteAllText($tempPath, $json, (New-Object Text.UTF8Encoding($true)))
+        if (Test-Stop) { return $null }
+        # Publish only a complete file. File.Move never overwrites an existing index.
+        [IO.File]::Move($tempPath, $path)
+        Write-Log "Index saved: $path" 'Ok'
+        $path
+    } finally {
+        if ($tempPath -and (Test-Path -LiteralPath $tempPath)) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function New-PersistentIndex([string]$Directory, [switch]$FreshScan) {
     $scanLock = $null
     Set-KeepAwake $true
     try {
@@ -236,20 +259,8 @@ function New-PersistentIndex([string]$Directory, [switch]$FreshScan) {
         }
         if ($unreadable.Count -gt 0) { $indexData | Add-Member NoteProperty Unreadable $unreadable }
         $data = ConvertTo-ValidatedIndex $indexData
-        $safeName = ($name -replace '[^\p{L}\p{Nd}_-]', '')
-        if (-not $safeName) { $safeName = 'iPhone' }
-        if ($safeName.Length -gt 60) { $safeName = $safeName.Substring(0, 60) }
-        $base = '{0}_{1:yyyyMMdd_HHmmss}' -f $safeName, $now
-        $path = Join-Path $directoryPath ($base + '.json')
-        if (Test-Path -LiteralPath $path) { $path = Join-Path $directoryPath ($base + '_' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.json') }
-        $tempPath = Join-Path $directoryPath ('.dcim-index-' + [guid]::NewGuid().ToString('N') + '.tmp')
-        $json = $data | ConvertTo-Json -Depth 6 -ErrorAction Stop
-        if (Test-Stop) { return $null }
-        [IO.File]::WriteAllText($tempPath, $json, (New-Object Text.UTF8Encoding($true)))
-        if (Test-Stop) { return $null }
-        # Publish only a complete file. File.Move never overwrites an existing index.
-        [IO.File]::Move($tempPath, $path)
-        Write-Log "Index saved: $path" 'Ok'
+        $path = Publish-PersistentIndex $directoryPath $data $now
+        if ($null -eq $path) { return $null }
         if ($unreadable.Count -gt 0) {
             Write-Log ("PARTIAL index: {0} files on the phone are not in it because their names could not be read. Copy them with File Explorer, or generate the index again later." -f $unreadable.Count) 'Error'
         }
@@ -258,8 +269,69 @@ function New-PersistentIndex([string]$Directory, [switch]$FreshScan) {
         catch { Write-Log "Index saved, but scan progress could not be removed: $($_.Exception.Message)" 'Warn' }
         [pscustomobject]@{ Path = $path; Data = $data }
     } finally {
-        if ($tempPath -and (Test-Path -LiteralPath $tempPath)) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
         if ($scanLock) { $scanLock.Dispose() }
+        Set-KeepAwake $false
+    }
+}
+
+function Update-PartialIndex($Index, [string]$Directory) {
+    # Reads again only the phone folders with unreadable names from a partial index and saves the
+    # result as a new index. All other folders keep their saved snapshot; the old file is kept.
+    $unreadable = @(Get-UnreadableList $Index.Data.Unreadable)
+    if ($unreadable.Count -eq 0) { throw 'The loaded index has no unreadable files to rescan.' }
+    $directoryItem = Get-Item -LiteralPath $Directory -ErrorAction Stop
+    if (-not $directoryItem.PSIsContainer) { throw 'The index location must be a directory.' }
+    $affected = @($unreadable | ForEach-Object { $_.Folder } | Sort-Object -Unique)
+    Set-KeepAwake $true
+    try {
+        Write-Log ("Rescanning {0} folder(s) with unreadable file names: {1}" -f $affected.Count, ($affected -join ', ')) 'Title'
+        Write-Log 'Use the same iPhone as for this index. Other folders keep their saved contents.' 'Warn'
+        if (-not (Wait-IPhoneRoot)) { return $null }
+        $fresh = @{}
+        for ($i = 0; $i -lt $affected.Count; $i++) {
+            if (Test-Stop) { return $null }
+            Send-Progress 'Scan' ($i + 1) $affected.Count
+            $read = Read-IPhoneFolderFiles $affected[$i] -RequireComplete
+            if ($null -eq $read -or (Test-Stop)) { return $null }
+            if ((Get-IPhoneState).Status -ne 'Ready') { throw 'The phone disconnected during the rescan; no new index was saved.' }
+            $fresh[$affected[$i]] = $read
+            Write-Log ("  {0}: {1} files, {2} still unreadable" -f $affected[$i], $read.Files.Count, $read.Unreadable.Count)
+        }
+        # Same folder order as a full scan, with the fresh result for each rescanned folder.
+        $byFolder = @{}
+        foreach ($file in $Index.Data.Files) {
+            if (-not $byFolder.ContainsKey($file.Folder)) { $byFolder[$file.Folder] = New-Object 'System.Collections.Generic.List[object]' }
+            $byFolder[$file.Folder].Add($file)
+        }
+        foreach ($folder in $affected) { $byFolder[$folder] = $fresh[$folder].Files }
+        $files = New-Object 'System.Collections.Generic.List[object]'
+        $left = New-Object 'System.Collections.Generic.List[object]'
+        [decimal]$bytes = 0
+        foreach ($folder in @($byFolder.Keys | Sort-Object)) {
+            foreach ($file in $byFolder[$folder]) { $files.Add($file); $bytes += [decimal]$file.Size }
+        }
+        foreach ($folder in $affected) { foreach ($entry in $fresh[$folder].Unreadable) { $left.Add($entry) } }
+        $now = [DateTimeOffset]::Now
+        $indexData = [pscustomobject]@{
+            Format = 'DCIMRescue.PersistentIndex'; Version = 1; GeneratedAt = $now.ToString('o')
+            DeviceName = $Index.Data.DeviceName; FileCount = $files.Count; TotalBytes = [uint64]$bytes; Files = $files.ToArray()
+        }
+        # The snapshot is only as new as its oldest part, so the original scan start is kept.
+        $started = if ($Index.Data.ScanStartedAt) { $Index.Data.ScanStartedAt } else { $Index.Data.GeneratedAt }
+        $indexData | Add-Member NoteProperty ScanStartedAt $started
+        if ($left.Count -gt 0) { $indexData | Add-Member NoteProperty Unreadable $left.ToArray() }
+        $data = ConvertTo-ValidatedIndex $indexData
+        $path = Publish-PersistentIndex $directoryItem.FullName $data $now
+        if ($null -eq $path) { return $null }
+        $recovered = $unreadable.Count - $left.Count
+        if ($left.Count -gt 0) {
+            Write-Log ("Rescan done: {0} names recovered, {1} still unreadable. The index is still PARTIAL; copy those files with File Explorer." -f [math]::Max(0, $recovered), $left.Count) 'Warn'
+            foreach ($entry in $left) { Write-Log ("   {0}" -f (Format-UnreadableEntry $entry)) 'Warn' }
+        } else {
+            Write-Log 'Rescan done: all names were read. The new index is complete.' 'Ok'
+        }
+        [pscustomobject]@{ Path = $path; Data = $data }
+    } finally {
         Set-KeepAwake $false
     }
 }
@@ -270,7 +342,7 @@ function Clear-PersistentIndex([hashtable]$State) {
 
 function Invoke-IndexedTask {
     param(
-        [ValidateSet('Generate', 'Copy', 'Verify')][string]$Mode,
+        [ValidateSet('Generate', 'Rescan', 'Copy', 'Verify')][string]$Mode,
         [hashtable]$State,
         [string]$IndexDirectory,
         [string]$Destination,
@@ -283,6 +355,16 @@ function Invoke-IndexedTask {
     $script:LogSink = $Log; $script:ProgressSink = $Progress; $script:StopCheck = $ShouldStop
     $script:LogFile = $null
     $index = $State.Index
+    if ($Mode -eq 'Rescan') {
+        if ($null -eq $index) { throw 'Load or generate a partial index first.' }
+        $index = Update-PartialIndex $index $IndexDirectory
+        if ($null -eq $index) { return [pscustomobject]@{ Stopped = $true } }
+        $State.Index = $index
+        return [pscustomobject]@{
+            Stopped = $false; Total = $index.Data.FileCount; TotalBytes = $index.Data.TotalBytes
+            Unreadable = @(Get-UnreadableList $index.Data.Unreadable)
+        }
+    }
     if ($Mode -eq 'Generate' -or $null -eq $index) {
         $index = New-PersistentIndex $IndexDirectory -FreshScan:$FreshScan
         if ($null -eq $index) { return [pscustomobject]@{ Stopped = $true } }
