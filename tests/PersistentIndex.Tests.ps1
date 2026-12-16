@@ -681,6 +681,46 @@ Test-Case 'Command-line copy without an index never uses an unusable name as a p
     Assert ($verify.Matching -eq 3 -and $verify.Missing.Count -eq 0 -and $verify.Unreadable.Count -eq 2) 'CLI check did not report unreadable names.'
 }
 
+function Get-IndexFileCount { @(Get-ChildItem -LiteralPath $script:IndexDirectory -Filter '*.json' | Where-Object Name -ne 'DCIMRescue.scan-progress.json').Count }
+Test-Case 'Rescan reads only folders with unreadable names and saves a complete index (issue #5)' {
+    Reset-Fixture
+    Add-IssueFolder @((New-FakeFile 'IMG_9001.HEIC' 9), (New-BlankName (New-FakeFile 'IMG_9002.HEIC' 7)), (New-BlankName (New-FakeFile 'IMG_9003.MOV' 8)))
+    $null = Invoke-TestTask Generate
+    $old = $script:State.Index
+    $oldHash = (Get-FileHash -LiteralPath $old.Path).Hash
+    foreach ($file in $script:IssueSub.Entries) { $file.Name = $file.RealName }
+    $readsBefore = $script:IssueSub.Reads
+    $result = Invoke-TestTask Rescan
+    Assert (-not $result.Stopped -and $result.Total -eq 6 -and $result.TotalBytes -eq 36 -and $result.Unreadable.Count -eq 0) 'Rescan did not recover the names.'
+    Assert ($script:FakeSub.Reads -eq 1 -and $script:IssueSub.Reads -eq $readsBefore + 1) 'Rescan read folders without unreadable names.'
+    Assert ($script:State.Index.Path -ne $old.Path -and (Get-FileHash -LiteralPath $old.Path).Hash -eq $oldHash -and (Get-IndexFileCount) -eq 2) 'Rescan replaced the old index file.'
+    $loaded = Import-PersistentIndex $script:State.Index.Path
+    Assert ($null -eq $loaded.Data.Unreadable -and $loaded.Data.ScanStartedAt -ceq $old.Data.ScanStartedAt) 'New index is not complete or lost the original scan start.'
+    Assert (@($loaded.Data.Files | Where-Object { $_.Folder -ceq '202612__' }).Count -eq 3) 'Rescanned folder is incomplete.'
+    Assert (($script:Logs -join "`n") -match 'all names were read') 'Rescan result was not logged.'
+}
+Test-Case 'Rescan keeps a partial index when names stay unreadable; errors and Stop change nothing' {
+    Reset-Fixture
+    Add-IssueFolder @((New-FakeFile 'IMG_9001.HEIC' 9), (New-BlankName (New-FakeFile 'IMG_9002.HEIC' 295819)))
+    $null = Invoke-TestTask Generate
+    $result = Invoke-TestTask Rescan
+    Assert ($result.Total -eq 4 -and $result.Unreadable.Count -eq 1 -and @($script:State.Index.Data.Unreadable).Count -eq 1) 'Still-unreadable name was lost.'
+    Assert ((Get-IndexFileCount) -eq 2) 'Rescan did not save a new index.'
+    $before = $script:State.Index
+    $script:IssueSub.FailRead = $true
+    Assert-Throws { Invoke-TestTask Rescan }
+    Assert ([object]::ReferenceEquals($before, $script:State.Index) -and (Get-IndexFileCount) -eq 2) 'Failed rescan changed the index.'
+    $script:IssueSub.FailRead = $false; $script:StopRequested = $true
+    $result = Invoke-TestTask Rescan
+    Assert ($result.Stopped -and [object]::ReferenceEquals($before, $script:State.Index) -and (Get-IndexFileCount) -eq 2) 'Stopped rescan changed the index.'
+    Assert (@(Get-ChildItem -LiteralPath $script:IndexDirectory -Filter '*.tmp' -Force).Count -eq 0 -and -not $script:Awake) 'Rescan left a temporary file or kept the PC awake.'
+    $script:StopRequested = $false
+    Reset-Fixture; $null = Invoke-TestTask Generate
+    Assert-Throws { Invoke-TestTask Rescan } # a complete index has nothing to rescan
+    $script:State.Index = $null
+    Assert-Throws { Invoke-TestTask Rescan }
+}
+
 # Read only the ETA formatter from the GUI; never construct/show the real application.
 $tokens = $null; $parseErrors = $null
 $guiAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $SourceDirectory 'iPhoneCopyGUI.ps1'), [ref]$tokens, [ref]$parseErrors)

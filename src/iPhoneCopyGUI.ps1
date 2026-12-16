@@ -129,6 +129,10 @@ $lblIndexInfo.AutoEllipsis = $true
 $lblIndexWarning = Add-Control (New-Object Windows.Forms.Label) 16 96 688 20 $grpIndex 'Top, Left, Right'
 $lblIndexWarning.ForeColor = $C.Orange
 $lblIndexWarning.AutoEllipsis = $true
+# Shown only for a partial index, next to its warning.
+$btnRescanUnreadable = Add-Control (New-Object Windows.Forms.Button) 556 90 148 26 $grpIndex 'Top, Right'
+$btnRescanUnreadable.Text = 'Rescan unreadable'
+$btnRescanUnreadable.Visible = $false
 
 # 4. actions
 $btnCopy = Add-Control (New-Object Windows.Forms.Button) 20 392 180 42
@@ -165,6 +169,7 @@ $toolTip.SetToolTip($btnVerify, 'Compares the current index with the folder (nam
 $toolTip.SetToolTip($btnGenerateIndex, 'Scans or resumes saved progress. Each complete folder is saved on the PC. A full JSON index is published only after the scan finishes.')
 $toolTip.SetToolTip($btnLoadIndex, 'Choose a saved JSON index. You are responsible for selecting the correct phone/library.')
 $toolTip.SetToolTip($btnClearIndex, 'Clears the active index only. Saved JSON files are kept.')
+$toolTip.SetToolTip($btnRescanUnreadable, 'Reads again only the phone folders with unreadable file names and saves a new index. Other folders are not rescanned; the old index file is kept.')
 $toolTip.SetToolTip($numRetries, 'How many times to retry a file that fails (e.g. the phone locked or the cable wiggled).')
 
 $txtDest.Text = if ($settings -and $settings.Destination) { $settings.Destination } else { Join-Path ([Environment]::GetFolderPath('MyPictures')) 'iPhone' }
@@ -193,6 +198,7 @@ function Update-DeviceStatus {
 function Set-Busy([bool]$Busy) {
     foreach ($ctl in @($btnCopy, $btnVerify, $btnBrowse, $btnRefresh, $txtDest, $numRetries, $btnGenerateIndex, $btnLoadIndex)) { $ctl.Enabled = -not $Busy }
     $btnClearIndex.Enabled = -not $Busy -and $null -ne $sync.Index
+    $btnRescanUnreadable.Enabled = -not $Busy
     $btnStop.Enabled = $Busy
     $btnCopy.BackColor = if ($Busy) { [Drawing.Color]::FromArgb(160, 190, 230) } else { $C.Accent }
 }
@@ -203,6 +209,7 @@ function Update-IndexStatus {
     if ($null -eq $current) {
         $lblIndexFile.Text = 'No index loaded. Copy and check scan the phone fresh every time.'
         $lblIndexInfo.Text = ''; $lblIndexWarning.Text = ''
+        $btnRescanUnreadable.Visible = $false
         $toolTip.SetToolTip($lblIndexFile, '')
         $toolTip.SetToolTip($lblIndexInfo, '')
     } else {
@@ -219,7 +226,11 @@ function Update-IndexStatus {
             $lblIndexInfo.Text += "   |   PARTIAL: $unreadableCount unreadable"
             $lblIndexWarning.Text = "PARTIAL index: $unreadableCount files have unreadable names and will not be copied. Copy them with File Explorer."
             $toolTip.SetToolTip($lblIndexWarning, ((@(Get-UnreadableList $current.Data.Unreadable) | Select-Object -First 20 | ForEach-Object { Format-UnreadableEntry $_ }) -join "`n"))
+            $btnRescanUnreadable.Visible = $true
+            $lblIndexWarning.Width = $btnRescanUnreadable.Left - $lblIndexWarning.Left - 8
         } else {
+            $btnRescanUnreadable.Visible = $false
+            $lblIndexWarning.Width = $lblIndexInfo.Width
             $lblIndexWarning.Text = 'Saved snapshot: photos taken later are not included. Clear the index or generate a new one to refresh.'
             $toolTip.SetToolTip($lblIndexWarning, '')
         }
@@ -276,13 +287,13 @@ function Get-CopyEtaText($Progress, [hashtable]$Estimate, [double]$NowSeconds) {
 function Start-Worker([string]$Mode) {
     if ($script:worker) { return }
     $freshScan = $false
-    if ($Mode -eq 'Generate' -or $null -eq $sync.Index) {
+    if ($Mode -ne 'Rescan' -and ($Mode -eq 'Generate' -or $null -eq $sync.Index)) {
         $choice = Get-ScanStartChoice
         if ($choice -eq 'Cancel') { return }
         $freshScan = $choice -eq 'Fresh'
     }
     $dest = $txtDest.Text.Trim()
-    if ($Mode -ne 'Generate') {
+    if ($Mode -ne 'Generate' -and $Mode -ne 'Rescan') {
         if (-not $dest) { [Windows.Forms.MessageBox]::Show('Choose a folder to save the photos to.', 'DCIM Rescue') | Out-Null; return }
         try { New-Item -ItemType Directory -Path $dest -Force -ErrorAction Stop | Out-Null }
         catch { [Windows.Forms.MessageBox]::Show("Can't use this folder:`n$($_.Exception.Message)", 'DCIM Rescue', 'OK', 'Error') | Out-Null; return }
@@ -295,7 +306,7 @@ function Start-Worker([string]$Mode) {
     $rtbLog.Clear()
     Set-Busy $true
     $progressBar.Style = 'Marquee'
-    $lblStatus.Text = if ($Mode -ne 'Generate' -and $sync.Index) { 'Using the loaded index...' } else { 'Connecting to the iPhone...' }
+    $lblStatus.Text = if ($Mode -eq 'Rescan') { 'Rescanning folders with unreadable file names...' } elseif ($Mode -ne 'Generate' -and $sync.Index) { 'Using the loaded index...' } else { 'Connecting to the iPhone...' }
 
     $rs = [runspacefactory]::CreateRunspace()
     $rs.ApartmentState = 'STA'   # Shell.Application COM needs STA
@@ -336,6 +347,7 @@ function Complete-Worker {
     $r = @($sync.Result)[-1]
     $dest = $txtDest.Text.Trim()
     if (-not $r) { $lblStatus.Text = 'Stopped because of an error - see the log below.'; return }
+    if ($r.Stopped -and $sync.Mode -eq 'Rescan') { $lblStatus.Text = 'Rescan stopped. The loaded index is unchanged.'; return }
     if ($r.Stopped) { $lblStatus.Text = 'Stopped. Completed scan folders and any loaded index are kept. Generate Index to resume.'; return }
 
     $unreadable = @(Get-UnreadableList $r.Unreadable)
@@ -343,7 +355,19 @@ function Complete-Worker {
     if ($unreadable.Count -gt 0) {
         $shown = (@($unreadable | Select-Object -First 10 | ForEach-Object { Format-UnreadableEntry $_ }) -join "`n")
         $more = if ($unreadable.Count -gt 10) { "`n(and $($unreadable.Count - 10) more, see the log)" } else { '' }
-        $unreadableText = "$($unreadable.Count) files on the phone have names that could not be read, so they are not in the list and were not copied:`n$shown$more`n`nCopy them with File Explorer, or generate a new index later."
+        $unreadableText = "$($unreadable.Count) files on the phone have names that could not be read, so they are not in the list and were not copied:`n$shown$more`n`nPress ""Rescan unreadable"" to read only those folders again, or copy them with File Explorer."
+    }
+
+    if ($sync.Mode -eq 'Rescan') {
+        $progressBar.Value = 1000
+        if ($unreadable.Count -gt 0) {
+            $lblStatus.Text = "Rescan saved a new index: $($r.Total) files, still $($unreadable.Count) unreadable. No files copied."
+            [Windows.Forms.MessageBox]::Show("A new index was saved and loaded, but it is still PARTIAL.`n`n$unreadableText", 'DCIM Rescue', 'OK', 'Warning') | Out-Null
+        } else {
+            $lblStatus.Text = "Rescan saved a complete index: $($r.Total) files ($(Format-Size $r.TotalBytes)). No files copied."
+            [Windows.Forms.MessageBox]::Show("All names were read. A new complete index was saved and loaded.`n`nPress ""Start copying"" to copy the missing files.", 'DCIM Rescue', 'OK', 'Information') | Out-Null
+        }
+        return
     }
 
     if ($sync.Mode -eq 'Generate') {
@@ -402,6 +426,7 @@ $btnBrowse.Add_Click({
 $btnCopy.Add_Click({ Start-Worker 'Copy' })
 $btnVerify.Add_Click({ Start-Worker 'Verify' })
 $btnGenerateIndex.Add_Click({ Start-Worker 'Generate' })
+$btnRescanUnreadable.Add_Click({ Start-Worker 'Rescan' })
 
 $btnLoadIndex.Add_Click({
     $dlg = New-Object Windows.Forms.OpenFileDialog

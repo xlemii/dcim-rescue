@@ -9,6 +9,9 @@
 - **Load Index** opens a file picker in that folder. Select a completed DCIM Rescue index;
   corrupt or incompatible files are rejected without replacing the current index.
 - **Clear Index** clears only the active index. It never deletes the saved JSON file.
+- **Rescan unreadable** appears only when the loaded index is partial (see
+  [Unreadable file names](#unreadable-file-names)). It reads again only the phone folders with
+  unreadable names and saves the result as a new index, which becomes active.
 - **Start copying** and **Check the copy** use the active index only if you generated or loaded
   one. Otherwise they scan the phone fresh every time (the scan is still saved and resumable),
   so photos taken in the meantime are never silently missed. **Stop** keeps a loaded index.
@@ -76,6 +79,12 @@ space, a duplicate in the same folder). Such a name is never used as a path belo
   BACKUP** instead of "All files copied successfully". The left-out files are listed in
   `iphone-copy-unreadable.txt` in the backup folder; the file is removed after a later
   complete copy. Copy those files with File Explorer, or generate a new index later.
+- **Rescan unreadable** fixes a partial index without a full scan: only the affected folders
+  are read again (other folders keep their saved contents, so use the same iPhone). The result is
+  saved as a new JSON file next to the old one, which is kept, and is loaded as the active index.
+  It keeps the original `ScanStartedAt`, because the other folders are as old as the first scan.
+  If some names are still unreadable, the new index stays partial. A failed or stopped rescan
+  leaves the loaded index and all files unchanged.
 - Scan progress saved by an older version with such names no longer blocks the scan. On resume,
   only the affected folders are read again; all other completed folders are reused.
 - **Load Index** still rejects a full index with an unsafe name in `Files`. The error names the

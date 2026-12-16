@@ -102,8 +102,8 @@ Apple Devices and reconnect the cable.
 Sometimes Windows reports a file on the phone without a usable name (often a photo iOS is
 still saving). DCIM Rescue reads such files again, and if the name is still unreadable it copies
 everything else and lists the left-out files (folder, size, reason) in the log and in
-`iphone-copy-unreadable.txt` in the backup folder. Copy those with File Explorer, or generate
-a new index later. Details: [docs/indexes.md](docs/indexes.md#unreadable-file-names).
+`iphone-copy-unreadable.txt` in the backup folder. Press **Rescan unreadable** to read only the
+affected folders again, or copy those files with File Explorer. Details: [docs/indexes.md](docs/indexes.md#unreadable-file-names).
 
 **HEIC or MOV files don't open.**
 Install **HEIF Image Extensions** and **HEVC Video Extensions** from the Microsoft Store.
