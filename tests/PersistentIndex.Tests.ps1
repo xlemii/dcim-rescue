@@ -62,10 +62,18 @@ function New-FakeFolder([object[]]$Entries) {
     $folder
 }
 function New-FakeFile([string]$Name, $Size) {
-    $file = [pscustomobject]@{ Name = $Name; Size = $Size; IsFolder = $false; StopOnSize = $false; DisconnectOnSize = $false }
+    # Name can be blanked to simulate a driver that reports no name; NameAfterReads > 0 restores
+    # RealName on that System.FileName read. PathDisplay simulates System.ItemPathDisplay.
+    $file = [pscustomobject]@{ Name = $Name; Size = $Size; IsFolder = $false; StopOnSize = $false; DisconnectOnSize = $false
+        RealName = $Name; NameReads = 0; NameAfterReads = 0; PathDisplay = $null }
     $file | Add-Member ScriptMethod ExtendedProperty {
         param($Property)
-        if ($Property -eq 'System.FileName') { return $this.Name }
+        if ($Property -eq 'System.FileName') {
+            $this.NameReads++
+            if ($this.NameAfterReads -gt 0 -and $this.NameReads -ge $this.NameAfterReads) { $this.Name = $this.RealName }
+            return $this.Name
+        }
+        if ($Property -eq 'System.ItemPathDisplay') { return $this.PathDisplay }
         if ($Property -eq 'System.Size') {
             if ($this.StopOnSize) { $script:StopRequested = $true }
             if ($this.DisconnectOnSize) { $script:DeviceReady = $false; $this.DisconnectOnSize = $false }
@@ -93,6 +101,7 @@ function Reset-Fixture {
     $script:StopRequested = $false; $script:StopAfterTransfer = $false; $script:FailTransfers = 0
     $script:ForbidDiscovery = $false; $script:DeviceReady = $true; $script:CancelWhenTemp = $false; $script:ReconnectOnWait = $false
     $script:LastDeviceName = $null
+    $script:NameRetryDelaysMs = @(0, 0) # name re-reads without real pauses
     $script:State = [hashtable]::Synchronized(@{ Index = $null })
     $script:Logs = New-Object 'System.Collections.Generic.List[string]'
     $script:FakeSub = New-FakeFolder @((New-FakeFile 'IMG_0001.JPG' 3), (New-FakeFile 'IMG_0002.MOV' 4), (New-FakeFile 'IMG_0003.AAE' 5))
@@ -519,6 +528,157 @@ Test-Case 'Clear and an early Stop keep the checkpoint on disk' {
     $script:StopRequested = $true
     $result = Invoke-TestTask Generate
     Assert ($result.Stopped -and (Get-FileHash -LiteralPath $path).Hash -eq $hash) 'Clear or early Stop destroyed progress.'
+}
+
+function New-BlankName($File) { $File.Name = ''; $File }
+function Add-IssueFolder([object[]]$Entries) {
+    # Mirrors issue #5: a current-month folder with two files whose names the driver did not report.
+    $script:IssueSub = New-FakeFolder $Entries
+    $script:FakeRoot.Entries += [pscustomobject]@{ Name = '202612__'; IsFolder = $true; GetFolder = $script:IssueSub }
+}
+function Get-CaughtMessage([scriptblock]$Action) {
+    try { & $Action | Out-Null } catch { return $_.Exception.Message }
+    throw 'ASSERTION FAILED: Expected an error.'
+}
+
+Test-Case 'File name checks reject unsafe names and accept normal ones' {
+    $bad = @($null, '', '   ', '.', '..', 'a<b.jpg', 'a:b.jpg', 'x/y.jpg', 'x\y.jpg', 'IMG.JPG.', 'IMG.JPG ',
+        'CON', 'con.jpg', 'NUL.txt', 'COM1.MOV', 'LPT9', 5)
+    foreach ($name in $bad) { Assert ($null -ne (Get-FileNameProblem $name)) "Unsafe name accepted: '$name'." }
+    $good = @('IMG_0001.HEIC', (([string][char]0x7167) + '.MOV'), 'CONSOLE.JPG', 'COM10.JPG', '.hidden', 'a b.jpg')
+    foreach ($name in $good) { Assert ($null -eq (Get-FileNameProblem $name)) "Safe name rejected: '$name'." }
+    Assert ((Get-FileNameProblem '') -eq 'empty name' -and (Get-FileNameProblem $null) -eq 'missing name') 'Reasons are not specific.'
+    Assert ((Get-FileNameProblem 'CON.jpg') -eq 'reserved Windows name' -and (Get-FileNameProblem 'a.') -eq 'ends with a period or space') 'Reasons are not specific.'
+}
+Test-Case 'Empty file names are left out with details instead of blocking the index (issue #5)' {
+    Reset-Fixture
+    Add-IssueFolder @((New-FakeFile 'IMG_9001.HEIC' 9), (New-BlankName (New-FakeFile 'IMG_9002.HEIC' 295819)), (New-BlankName (New-FakeFile 'IMG_9003.MOV' 262101)))
+    $result = Invoke-TestTask Generate
+    Assert (-not $result.Stopped -and $result.Total -eq 4 -and $result.TotalBytes -eq 21) 'Valid files were not indexed.'
+    Assert ($result.Unreadable.Count -eq 2) 'Unreadable files were not reported.'
+    $entry = $script:State.Index.Data.Unreadable[0]
+    Assert ($entry.Folder -ceq '202612__' -and $entry.Name -ceq '' -and $entry.Size -eq 295819 -and $entry.Reason -eq 'empty name') 'Unreadable entry lacks details.'
+    Assert (-not (Test-Path -LiteralPath (Get-ScanCheckpointPath $script:IndexDirectory))) 'Scan progress was not retired.'
+    Assert ($script:IssueSub.Reads -eq 2 -and $script:FakeSub.Reads -eq 1) 'Only the affected folder should be read again.'
+    $log = $script:Logs -join "`n"
+    Assert ($log -match '202612__\\\(no name\) - 295819 bytes - empty name' -and $log -match 'PARTIAL index') 'Log does not name the folder, size and reason.'
+    $loaded = Import-PersistentIndex $script:State.Index.Path
+    Assert ($loaded.Data.FileCount -eq 4 -and @($loaded.Data.Unreadable).Count -eq 2 -and $loaded.Data.Unreadable[1].Size -eq 262101) 'Partial index did not round-trip.'
+}
+Test-Case 'A name missing for a moment is read again, also from the display path' {
+    foreach ($case in @('ItemRetry', 'FolderRetry', 'DisplayPath')) {
+        Reset-Fixture
+        $file = New-BlankName (New-FakeFile 'IMG_9002.HEIC' 7)
+        switch ($case) {
+            ItemRetry { $file.NameAfterReads = 2 }   # first read empty, short re-read works
+            FolderRetry { $file.NameAfterReads = 4 } # all three reads empty, works when the folder is read again
+            DisplayPath { $file.PathDisplay = 'This PC\Apple iPhone\Internal Storage\202612__\IMG_9002.HEIC' }
+        }
+        Add-IssueFolder @((New-FakeFile 'IMG_9001.HEIC' 9), $file)
+        $result = Invoke-TestTask Generate
+        Assert ($result.Total -eq 5 -and $result.Unreadable.Count -eq 0) "$case did not recover the name."
+        Assert (@($script:State.Index.Data.Files | Where-Object Name -ceq 'IMG_9002.HEIC').Count -eq 1) "$case indexed the wrong name."
+        $expectedReads = if ($case -eq 'FolderRetry') { 2 } else { 1 }
+        Assert ($script:IssueSub.Reads -eq $expectedReads) "$case read the folder $($script:IssueSub.Reads) times."
+        Assert ($null -eq $script:State.Index.Data.Unreadable) "$case saved a partial index."
+    }
+}
+Test-Case 'Duplicate and unsafe names on the phone are reported instead of failing the scan' {
+    Reset-Fixture
+    Add-IssueFolder @((New-FakeFile 'IMG_1.JPG' 1), (New-FakeFile 'img_1.jpg' 2), (New-FakeFile 'CON.JPG' 3), (New-FakeFile 'bad:name.JPG' 4))
+    $result = Invoke-TestTask Generate
+    Assert ($result.Total -eq 4 -and $result.Unreadable.Count -eq 3) 'Duplicate or unsafe names were not separated.'
+    $reasons = @($result.Unreadable | ForEach-Object Reason)
+    Assert ($reasons -contains 'duplicate name in this folder' -and $reasons -contains 'reserved Windows name' -and $reasons -contains 'invalid Windows characters') 'Reasons are missing.'
+}
+Test-Case 'Copy with a partial index copies the rest, resumes and never claims a complete backup' {
+    Reset-Fixture
+    Add-IssueFolder @((New-FakeFile 'IMG_9001.HEIC' 9), (New-BlankName (New-FakeFile 'IMG_9002.HEIC' 295819)), (New-BlankName (New-FakeFile 'IMG_9003.MOV' 262101)))
+    $null = Invoke-TestTask Generate
+    $report = Join-Path $script:Destination 'iphone-copy-unreadable.txt'
+    $script:StopAfterTransfer = $true
+    $first = Invoke-TestTask Copy
+    Assert ($first.Stopped -and (Test-Path -LiteralPath $report)) 'Stopped partial copy lost the report.'
+    $script:StopRequested = $false; $script:StopAfterTransfer = $false; $script:Logs.Clear()
+    $result = Invoke-TestTask Copy
+    Assert ($result.Copied -eq 3 -and $result.Skipped -eq 1 -and $result.Failed.Count -eq 0 -and $result.Unreadable.Count -eq 2) 'Resumed partial copy is wrong.'
+    Assert ($script:Copies -eq 4) 'Unreadable files were transferred.'
+    $text = Get-Content -LiteralPath $report -Raw
+    Assert ($text -match '202612__\\\(no name\) - 295819 bytes - empty name' -and $text -match '262101') 'Report lacks the left-out files.'
+    $log = $script:Logs -join "`n"
+    Assert ($log -match 'PARTIAL BACKUP' -and $log -notmatch 'All files copied successfully') 'Partial backup was reported as complete.'
+    $verify = Invoke-TestTask Verify
+    Assert ($verify.Matching -eq 4 -and $verify.Unreadable.Count -eq 2 -and (($script:Logs -join "`n") -match 'The backup is PARTIAL')) 'Check did not flag the partial backup.'
+    # Names readable again: a new index is complete and the stale report is removed.
+    foreach ($file in $script:IssueSub.Entries) { $file.Name = $file.RealName; if ($file.Size -gt 64) { $file.Size = 8 } }
+    Clear-PersistentIndex $script:State; $script:Logs.Clear()
+    $result = Invoke-TestTask Copy
+    Assert ($result.Unreadable.Count -eq 0 -and $result.Copied -eq 2 -and -not (Test-Path -LiteralPath $report)) 'Complete copy kept the old report.'
+    Assert (($script:Logs -join "`n") -match 'All files copied successfully') 'Complete copy not reported as complete.'
+}
+Test-Case 'Scan progress with empty names from older versions resumes by reading only that folder (issue #5)' {
+    Reset-Fixture; Add-ResumeFixture
+    $script:ThirdSub.FailRead = $true
+    Assert-Throws { Invoke-TestTask Generate }
+    $path = Get-ScanCheckpointPath $script:IndexDirectory
+    $data = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    $data.PSObject.Properties.Remove('Unreadable') # the format written before this fix
+    $data.Files = @($data.Files) + @([pscustomobject]@{ Folder = '202612_a'; Name = ''; Size = 5 }, [pscustomobject]@{ Folder = '202612_a'; Name = ''; Size = 6 })
+    $data.FileCount = $data.Files.Count; $data.TotalBytes = 3 + 4 + 5 + 6 + 7 + 5 + 6
+    $data | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $path -Encoding UTF8
+    $progress = Import-ScanCheckpoint $script:IndexDirectory
+    Assert ((@($progress.CompletedFolders) -join ',') -ceq '202612_b' -and (@($progress.Folders) -join ',') -ceq '202612_b,202612_a,202612_c') 'Affected folder was not moved back into the plan.'
+    Assert ((@($progress.RescanFolders) -join ',') -ceq '202612_a' -and $progress.FileCount -eq 2 -and $progress.TotalBytes -eq 13) 'Wrong resumable state.'
+    $script:ThirdSub.FailRead = $false; $script:SecondSub.FailRead = $true # completed folder B must not be read again
+    $result = Invoke-TestTask Generate
+    Assert ($result.Total -eq 6 -and $result.TotalBytes -eq 33 -and $result.Unreadable.Count -eq 0) 'Resume did not rebuild the affected folder.'
+    Assert ($script:FakeSub.Reads -eq 2 -and $script:SecondSub.Reads -eq 1) 'Wrong folders were read again.'
+    $null = Import-PersistentIndex $script:State.Index.Path
+}
+Test-Case 'Large scan progress with a few unusable names keeps every valid entry' {
+    Reset-Fixture
+    $folders = @(1..80 | ForEach-Object { '2025{0:D2}_a' -f $_ }) + '202612__'
+    $files = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($folder in $folders[0..79]) { for ($i = 0; $i -lt 194; $i++) { $files.Add([pscustomobject]@{ Folder = $folder; Name = ('IMG_{0:D4}.HEIC' -f $i); Size = 10 }) } }
+    for ($i = 0; $i -lt 40; $i++) { $files.Add([pscustomobject]@{ Folder = '202612__'; Name = ('IMG_{0:D4}.HEIC' -f $i); Size = 10 }) }
+    $files.Add([pscustomobject]@{ Folder = '202612__'; Name = ''; Size = 295819 })
+    $files.Add([pscustomobject]@{ Folder = '202612__'; Name = ''; Size = 262101 })
+    $now = [DateTimeOffset]::Now.ToString('o')
+    $data = [pscustomobject]@{
+        Format = 'DCIMRescue.ScanProgress'; Version = 1; StartedAt = $now; UpdatedAt = $now; DeviceName = 'Large simulated library'
+        Folders = $folders; CompletedFolders = $folders; FileCount = 15562; TotalBytes = 15560 * 10 + 295819 + 262101; Files = $files.ToArray()
+    }
+    $data | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Get-ScanCheckpointPath $script:IndexDirectory) -Encoding UTF8
+    $progress = Import-ScanCheckpoint $script:IndexDirectory
+    Assert ($progress.FileCount -eq 15520 -and $progress.TotalBytes -eq 155200 -and @($progress.CompletedFolders).Count -eq 80) 'Valid entries were lost.'
+    Assert ((@($progress.RescanFolders) -join ',') -ceq '202612__' -and @($progress.Folders)[-1] -ceq '202612__') 'Affected folder is not scheduled for a new read.'
+}
+Test-Case 'Invalid index errors name the folder, file, size and reason' {
+    Reset-Fixture; $null = Invoke-TestTask Generate
+    $validJson = Get-Content -LiteralPath $script:State.Index.Path -Raw
+    $badPath = Join-Path $script:CaseRoot 'bad.json'
+    $data = $validJson | ConvertFrom-Json; $data.Files[0].Name = ''
+    $data | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $badPath -Encoding UTF8
+    $message = Get-CaughtMessage { Import-PersistentIndex $badPath }
+    Assert ($message -match '202612_a\\\(no name\) - 3 bytes - empty name') "Error lacks details: $message"
+    foreach ($mutation in @(
+        { param($d) $d | Add-Member NoteProperty Unreadable 'not a list' },
+        { param($d) $d | Add-Member NoteProperty Unreadable @([pscustomobject]@{ Folder = '..'; Name = ''; Size = 1; Reason = 'empty name' }) },
+        { param($d) $d | Add-Member NoteProperty Unreadable @([pscustomobject]@{ Folder = '202612_a'; Name = ''; Size = -1; Reason = 'empty name' }) }
+    )) {
+        $data = $validJson | ConvertFrom-Json; & $mutation $data
+        $data | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $badPath -Encoding UTF8
+        Assert-Throws { Import-PersistentIndex $badPath }
+    }
+}
+Test-Case 'Command-line copy without an index never uses an unusable name as a path' {
+    Reset-Fixture
+    $script:FakeSub.Entries += @((New-FakeFile '..' 4), (New-BlankName (New-FakeFile 'IMG_9.JPG' 5)))
+    $result = Invoke-IPhoneCopy -Destination $script:Destination
+    Assert ($result.Copied -eq 3 -and $script:Copies -eq 3 -and $result.Unreadable.Count -eq 2) 'Unusable names reached the copy step.'
+    Assert (Test-Path -LiteralPath (Join-Path $script:Destination 'iphone-copy-unreadable.txt')) 'CLI copy did not write the report.'
+    $verify = Invoke-IPhoneVerify -Destination $script:Destination
+    Assert ($verify.Matching -eq 3 -and $verify.Missing.Count -eq 0 -and $verify.Unreadable.Count -eq 2) 'CLI check did not report unreadable names.'
 }
 
 # Read only the ETA formatter from the GUI; never construct/show the real application.
