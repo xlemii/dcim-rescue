@@ -10,13 +10,27 @@ function ConvertTo-IndexInteger($Value, [string]$Field) {
 
 function Test-IndexPathPart($Value) {
     # Loaded names are used below the destination, including when replacing incomplete files.
-    ($Value -is [string]) -and -not [string]::IsNullOrWhiteSpace($Value) -and
-        $Value -ne '.' -and $Value -ne '..' -and
-        $Value.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -lt 0 -and
-        $Value -notmatch '[. ]$' -and $Value -notmatch '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)'
+    $null -eq (Get-FileNameProblem $Value)
 }
 
-function ConvertTo-ValidatedIndex($Data) {
+function ConvertTo-ValidatedUnreadable($Value) {
+    # Optional list of files left out because their names could not be read. Never used as paths.
+    if ($null -eq $Value) { return , @() }
+    if ($Value -isnot [array]) { throw 'Invalid index: Unreadable must be an array.' }
+    $list = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($entry in $Value) {
+        $problem = if ($null -eq $entry) { 'missing entry' } else { Get-FileNameProblem $entry.Folder }
+        if ($problem) { throw "Invalid index: unreadable file entry has an unsafe folder name ($problem)." }
+        if ($null -ne $entry.Name -and $entry.Name -isnot [string]) { throw 'Invalid index: unreadable file name must be text.' }
+        if ($entry.Reason -isnot [string]) { throw 'Invalid index: unreadable file entry needs a reason.' }
+        $list.Add([pscustomobject]@{ Folder = $entry.Folder; Name = [string]$entry.Name; Size = (ConvertTo-IndexInteger $entry.Size 'Unreadable size'); Reason = $entry.Reason })
+    }
+    , $list.ToArray()
+}
+
+function ConvertTo-ValidatedIndex($Data, [switch]$SeparateUnusableNames) {
+    # -SeparateUnusableNames moves entries with unusable file names (e.g. empty, from older scan
+    # progress) to Unreadable instead of rejecting everything. Folder names are always checked.
     if ($null -eq $Data -or $Data.Format -cne 'DCIMRescue.PersistentIndex' -or
         (ConvertTo-IndexInteger $Data.Version 'Version') -ne 1) {
         throw 'Invalid or unsupported DCIM Rescue index format.'
@@ -36,25 +50,41 @@ function ConvertTo-ValidatedIndex($Data) {
     if ($count -ne $Data.Files.Count) { throw 'Invalid index: file count does not match Files.' }
     $seen = @{}
     $files = New-Object 'System.Collections.Generic.List[object]'
+    $unreadable = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($entry in (ConvertTo-ValidatedUnreadable $Data.Unreadable)) { $unreadable.Add($entry) }
     [decimal]$bytes = 0
+    [decimal]$keptBytes = 0
     foreach ($file in $Data.Files) {
-        if (-not (Test-IndexPathPart $file.Folder) -or -not (Test-IndexPathPart $file.Name)) {
-            throw 'Invalid index: unsafe or missing folder/file name.'
-        }
-        $key = "$($file.Folder)\$($file.Name)"
-        if ($seen.ContainsKey($key)) { throw "Invalid index: duplicate file $key." }
-        $seen[$key] = $true
+        $folderProblem = Get-FileNameProblem $file.Folder
+        if ($folderProblem) { throw "Invalid index: unsafe or missing folder name '$($file.Folder)' ($folderProblem)." }
         $size = ConvertTo-IndexInteger $file.Size 'Size'
         $bytes += [decimal]$size
         if ($bytes -gt [decimal][uint64]::MaxValue) { throw 'Invalid index: total size is too large.' }
+        $nameProblem = Get-FileNameProblem $file.Name
+        $key = "$($file.Folder)\$($file.Name)"
+        if (-not $nameProblem -and $seen.ContainsKey($key)) {
+            if (-not $SeparateUnusableNames) { throw "Invalid index: duplicate file $key." }
+            $nameProblem = 'duplicate name in this folder'
+        }
+        if ($nameProblem) {
+            $entry = [pscustomobject]@{ Folder = $file.Folder; Name = [string]$file.Name; Size = $size; Reason = $nameProblem }
+            if (-not $SeparateUnusableNames) {
+                throw ("Invalid index: unsafe or missing file name: {0}. Scan the phone again, or remove this entry." -f (Format-UnreadableEntry $entry))
+            }
+            $unreadable.Add($entry); continue
+        }
+        $seen[$key] = $true
+        $keptBytes += [decimal]$size
         $files.Add([pscustomobject]@{ Folder = $file.Folder; Name = $file.Name; Size = $size })
     }
     if ($bytes -ne [decimal]$expectedBytes) { throw 'Invalid index: total size does not match Files.' }
     $validated = [pscustomobject]@{
         Format = 'DCIMRescue.PersistentIndex'; Version = 1
         GeneratedAt = $generated.ToString('o'); DeviceName = $Data.DeviceName
-        FileCount = $files.Count; TotalBytes = [uint64]$bytes; Files = $files.ToArray()
+        FileCount = $files.Count; TotalBytes = [uint64]$keptBytes; Files = $files.ToArray()
     }
+    # Only partial indexes carry this optional field, so complete ones stay byte-for-byte as before.
+    if ($unreadable.Count -gt 0) { $validated | Add-Member NoteProperty Unreadable $unreadable.ToArray() }
     if ($null -ne $Data.ScanStartedAt) {
         $started = [DateTimeOffset]::MinValue
         if ($Data.ScanStartedAt -isnot [string] -or
@@ -89,11 +119,13 @@ function Import-ScanCheckpoint([string]$Directory) {
         throw 'Invalid or unsupported scan progress format. It is not a completed index.'
     }
     # Reuse the full index's metadata/path checks, but never expose the result as an active index.
+    # Unusable file names (e.g. empty ones saved by older versions) are separated, not fatal, so
+    # the scan can resume by reading only their folders again.
     $validated = ConvertTo-ValidatedIndex ([pscustomobject]@{
         Format = 'DCIMRescue.PersistentIndex'; Version = 1
         GeneratedAt = $data.UpdatedAt; ScanStartedAt = $data.StartedAt; DeviceName = $data.DeviceName
-        FileCount = $data.FileCount; TotalBytes = $data.TotalBytes; Files = $data.Files
-    })
+        FileCount = $data.FileCount; TotalBytes = $data.TotalBytes; Files = $data.Files; Unreadable = $data.Unreadable
+    }) -SeparateUnusableNames
     if ($null -eq $validated.ScanStartedAt -or $data.Folders -isnot [array] -or $data.CompletedFolders -isnot [array] -or
         $data.CompletedFolders.Count -gt $data.Folders.Count) { throw 'Invalid scan progress: missing or invalid folder list.' }
     $seen = @{}
@@ -108,14 +140,33 @@ function Import-ScanCheckpoint([string]$Directory) {
         }
         $done[$data.CompletedFolders[$i]] = $true
     }
-    foreach ($file in $validated.Files) {
+    $unreadable = @(Get-UnreadableList $validated.Unreadable)
+    foreach ($file in @($validated.Files) + $unreadable) {
         if (-not $done.ContainsKey($file.Folder)) { throw 'Invalid scan progress: files from an unfinished folder.' }
     }
+    $folders = @($data.Folders)
+    $completedFolders = @($data.CompletedFolders)
+    $files = @($validated.Files)
+    $rescan = @()
+    if ($unreadable.Count -gt 0) {
+        # Move folders with unreadable names right after the reused ones, so completed folders stay
+        # a prefix of the plan and only those folders are read again on resume.
+        $affected = @{}
+        foreach ($entry in $unreadable) { $affected[$entry.Folder] = $true }
+        $rescan = @($completedFolders | Where-Object { $affected.ContainsKey($_) })
+        $kept = @($completedFolders | Where-Object { -not $affected.ContainsKey($_) })
+        $folders = $kept + $rescan + @($folders | Select-Object -Skip $completedFolders.Count)
+        $completedFolders = $kept
+        $files = @($files | Where-Object { -not $affected.ContainsKey($_.Folder) })
+    }
+    [decimal]$bytes = 0
+    foreach ($file in $files) { $bytes += [decimal]$file.Size }
     [pscustomobject]@{
         Format = 'DCIMRescue.ScanProgress'; Version = 1; StartedAt = $validated.ScanStartedAt
         UpdatedAt = $validated.GeneratedAt; DeviceName = $validated.DeviceName
-        Folders = @($data.Folders); CompletedFolders = @($data.CompletedFolders)
-        FileCount = $validated.FileCount; TotalBytes = $validated.TotalBytes; Files = $validated.Files
+        Folders = $folders; CompletedFolders = $completedFolders
+        FileCount = $files.Count; TotalBytes = [uint64]$bytes; Files = $files
+        Unreadable = @(); RescanFolders = $rescan
     }
 }
 
@@ -152,7 +203,7 @@ function New-PersistentIndex([string]$Directory, [switch]$FreshScan) {
         $scanState = @{ Data = $resume }
         $startedAt = if ($resume) { $resume.StartedAt } else { [DateTimeOffset]::Now.ToString('o') }
         $saveProgress = {
-            param($folders, $completed, $files)
+            param($folders, $completed, $files, $unreadable)
             [decimal]$total = 0
             foreach ($file in $files) { $total += [decimal]$file.Size }
             $deviceName = if ($resume) { $resume.DeviceName } elseif ($script:LastDeviceName) { $script:LastDeviceName } else { 'iPhone' }
@@ -161,6 +212,7 @@ function New-PersistentIndex([string]$Directory, [switch]$FreshScan) {
                 UpdatedAt = [DateTimeOffset]::Now.ToString('o'); DeviceName = $deviceName
                 Folders = @($folders); CompletedFolders = @($completed)
                 FileCount = $files.Count; TotalBytes = [uint64]$total; Files = $files.ToArray()
+                Unreadable = @(Get-UnreadableList $unreadable)
             }
             Save-ScanCheckpoint $checkpointPath $snapshot
             $scanState.Data = $snapshot
@@ -176,11 +228,14 @@ function New-PersistentIndex([string]$Directory, [switch]$FreshScan) {
         foreach ($file in $plan) { $bytes += [decimal]$file.Size }
         $name = $scanState.Data.DeviceName
         $now = [DateTimeOffset]::Now
-        $data = ConvertTo-ValidatedIndex ([pscustomobject]@{
+        $unreadable = @(Get-UnreadableList $scanState.Data.Unreadable)
+        $indexData = [pscustomobject]@{
             Format = 'DCIMRescue.PersistentIndex'; Version = 1; GeneratedAt = $now.ToString('o')
             ScanStartedAt = $startedAt
             DeviceName = $name; FileCount = $plan.Count; TotalBytes = [uint64]$bytes; Files = @($plan.ToArray())
-        })
+        }
+        if ($unreadable.Count -gt 0) { $indexData | Add-Member NoteProperty Unreadable $unreadable }
+        $data = ConvertTo-ValidatedIndex $indexData
         $safeName = ($name -replace '[^\p{L}\p{Nd}_-]', '')
         if (-not $safeName) { $safeName = 'iPhone' }
         if ($safeName.Length -gt 60) { $safeName = $safeName.Substring(0, 60) }
@@ -195,6 +250,9 @@ function New-PersistentIndex([string]$Directory, [switch]$FreshScan) {
         # Publish only a complete file. File.Move never overwrites an existing index.
         [IO.File]::Move($tempPath, $path)
         Write-Log "Index saved: $path" 'Ok'
+        if ($unreadable.Count -gt 0) {
+            Write-Log ("PARTIAL index: {0} files on the phone are not in it because their names could not be read. Copy them with File Explorer, or generate the index again later." -f $unreadable.Count) 'Error'
+        }
         # Only a successfully published full index can retire the scan checkpoint.
         try { Remove-Item -LiteralPath $checkpointPath -Force -ErrorAction Stop }
         catch { Write-Log "Index saved, but scan progress could not be removed: $($_.Exception.Message)" 'Warn' }
@@ -234,7 +292,10 @@ function Invoke-IndexedTask {
         # index uses its fresh scan for this run only, so the next run scans the phone again and
         # never silently misses photos taken in the meantime.
         $State.Index = $index
-        return [pscustomobject]@{ Stopped = $false; Total = $index.Data.FileCount; TotalBytes = $index.Data.TotalBytes }
+        return [pscustomobject]@{
+            Stopped = $false; Total = $index.Data.FileCount; TotalBytes = $index.Data.TotalBytes
+            Unreadable = @(Get-UnreadableList $index.Data.Unreadable)
+        }
     }
     if (Test-Stop) { return [pscustomobject]@{ Stopped = $true } }
     if ($null -ne $State.Index) {
@@ -244,6 +305,7 @@ function Invoke-IndexedTask {
     }
     $argsForRun = @{
         Destination = $Destination; FileList = $index.Data.Files
+        Unreadable = @(Get-UnreadableList $index.Data.Unreadable)
         Log = $Log; Progress = $Progress; ShouldStop = $ShouldStop
     }
     if ($Mode -eq 'Verify') { Invoke-IPhoneVerify @argsForRun }

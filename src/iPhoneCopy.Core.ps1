@@ -59,10 +59,70 @@ function Format-Size([double]$Bytes) {
     "{0:N1} MB" -f ($Bytes / 1MB)
 }
 
+function Get-FileNameProblem($Value) {
+    # Why a phone name cannot be used as one Windows path part, or $null when it is safe.
+    # Names are joined below the destination, so anything that could escape it is rejected.
+    if ($null -eq $Value) { return 'missing name' }
+    if ($Value -isnot [string]) { return 'name is not text' }
+    if ($Value.Length -eq 0) { return 'empty name' }
+    if ([string]::IsNullOrWhiteSpace($Value)) { return 'name is only spaces' }
+    if ($Value -eq '.' -or $Value -eq '..') { return 'reserved path name' }
+    if ($Value.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { return 'invalid Windows characters' }
+    if ($Value -match '[. ]$') { return 'ends with a period or space' }
+    if ($Value -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)') { return 'reserved Windows name' }
+    $null
+}
+
+function Get-ItemNameCandidates($Item) {
+    # .Name hides extensions when Explorer is set to do so - the real file name is in System.FileName.
+    # Some drivers briefly report no name at all (e.g. for photos iOS is still saving); the last
+    # part of the display path is the next source that usually keeps the extension.
+    try { $n = $Item.ExtendedProperty('System.FileName'); if ($n) { [string]$n } } catch {}
+    try { $n = $Item.Name; if ($n) { [string]$n } } catch {}
+    try {
+        $p = [string]$Item.ExtendedProperty('System.ItemPathDisplay')
+        if ($p) { $leaf = $p.Substring($p.LastIndexOf('\') + 1); if ($leaf) { $leaf } }
+    } catch {}
+}
+
 function Get-ItemFileName($Item) {
-    # .Name hides extensions when Explorer is set to do so - the real file name is in System.FileName
-    try { $n = $Item.ExtendedProperty('System.FileName'); if ($n) { return [string]$n } } catch {}
-    [string]$Item.Name
+    # Returns the first safe name. If there is none, the item is read again after short pauses,
+    # and finally the first name seen (possibly empty) is returned so the caller can report it.
+    $delays = if ($null -ne $script:NameRetryDelaysMs) { @($script:NameRetryDelaysMs) } else { @(250, 750) }
+    $first = $null
+    for ($attempt = 0; $attempt -le $delays.Count; $attempt++) {
+        if ($attempt -gt 0) {
+            if (Test-Stop) { break }
+            if ($delays[$attempt - 1] -gt 0) { Start-Sleep -Milliseconds $delays[$attempt - 1] }
+        }
+        foreach ($name in @(Get-ItemNameCandidates $Item)) {
+            if ($null -eq (Get-FileNameProblem $name)) { return $name }
+            if ($null -eq $first) { $first = $name }
+        }
+    }
+    [string]$first
+}
+
+function Get-UnreadableList($Value) {
+    # Optional list of files left out of a plan because their names could not be used.
+    # Enumerated by hand: @() over a generic List throws "Argument types do not match" in PS 5.1.
+    $out = New-Object 'System.Collections.Generic.List[object]'
+    if ($null -ne $Value) { foreach ($entry in $Value) { if ($null -ne $entry) { $out.Add($entry) } } }
+    $out.ToArray()
+}
+
+function Format-UnreadableEntry($Entry) {
+    $name = if ([string]::IsNullOrEmpty($Entry.Name)) { '(no name)' } else { $Entry.Name }
+    '{0}\{1} - {2} bytes - {3}' -f $Entry.Folder, $name, $Entry.Size, $Entry.Reason
+}
+
+function Write-UnreadableReport([string]$Path, [object[]]$Entries) {
+    $lines = @(
+        '# DCIM Rescue: files on the phone whose names could not be read. They are NOT in the backup.'
+        '# Copy them with File Explorer, or generate a new index later and copy again.'
+        '# Folder\Name - size - reason'
+    ) + @($Entries | ForEach-Object { Format-UnreadableEntry $_ })
+    $lines | Set-Content -LiteralPath $Path -Encoding UTF8
 }
 
 function Get-ItemFileSize($Item, [switch]$RequireKnownSize) {
@@ -132,10 +192,47 @@ function Get-FileIndex($Folder) {
     $map
 }
 
+function Read-IPhoneFolderFiles([string]$FolderName, [switch]$RequireComplete) {
+    # Reads one phone folder as @{ Files; Unreadable; Skipped }, or $null when stopped.
+    # A file whose name cannot be used safely is reported in Unreadable instead of failing the scan.
+    $sub = Get-IPhoneSubFolder $FolderName
+    if (Test-Stop) { return $null }
+    if (-not $sub) {
+        if ($RequireComplete) { throw "Can't open $FolderName; the index was not saved." }
+        Write-Log "  Can't open $FolderName - skipped" 'Error'
+        return @{ Files = $null; Unreadable = $null; Skipped = $true }
+    }
+    $items = $sub.Items()
+    if ($RequireComplete -and $null -eq $items) { throw "Can't read $FolderName; the index was not saved." }
+    $entries = @($items)
+    if ($RequireComplete -and $entries.Count -ne $items.Count) { throw "Incomplete enumeration of $FolderName; the index was not saved." }
+    $files = New-Object 'System.Collections.Generic.List[object]'
+    $unreadable = New-Object 'System.Collections.Generic.List[object]'
+    $seen = @{}   # case-insensitive, like Windows file names
+    foreach ($it in $entries) {
+        if (Test-Stop) { return $null }
+        if ($it.IsFolder) { continue }
+        $name = Get-ItemFileName $it
+        $problem = Get-FileNameProblem $name
+        if (-not $problem -and $seen.ContainsKey($name)) { $problem = 'duplicate name in this folder' }
+        if ($problem) {
+            $entry = [pscustomobject]@{ Folder = $FolderName; Name = [string]$name; Size = (Get-ItemFileSize $it); Reason = $problem }
+            $unreadable.Add($entry)
+            Write-Log ("  Name could not be read, file left out: {0}" -f (Format-UnreadableEntry $entry)) 'Warn'
+            continue
+        }
+        $seen[$name] = $true
+        $files.Add([pscustomobject]@{ Folder = $FolderName; Name = $name; Size = (Get-ItemFileSize $it -RequireKnownSize:$RequireComplete) })
+    }
+    @{ Files = $files; Unreadable = $unreadable; Skipped = $false }
+}
+
 function Get-IPhoneFileList([switch]$RequireComplete, $ResumeCheckpoint = $null, [scriptblock]$OnCheckpoint) {
     # Lists every file on the phone as { Folder, Name, Size }. Returns $null when stopped.
+    # Files with unusable names are left out and listed in $script:LastScanUnreadable.
     # Persistent plans must not silently skip inaccessible folders or enumeration errors.
     if ($RequireComplete) { $ErrorActionPreference = 'Stop' }
+    $script:LastScanUnreadable = @()
     $root = Wait-IPhoneRoot
     if (-not $root) { return $null }
     if ($null -ne $ResumeCheckpoint) { $folders = @($ResumeCheckpoint.Folders) }
@@ -149,51 +246,80 @@ function Get-IPhoneFileList([switch]$RequireComplete, $ResumeCheckpoint = $null,
     Write-Log ("{0} folders in the scan plan, reading the file list (this can take a few minutes)..." -f $folders.Count) 'Title'
 
     $list = New-Object System.Collections.Generic.List[object]
+    $unreadable = New-Object System.Collections.Generic.List[object]
     $completed = New-Object 'System.Collections.Generic.List[string]'
     if ($null -ne $ResumeCheckpoint) {
         foreach ($file in $ResumeCheckpoint.Files) { $list.Add($file) }
+        foreach ($entry in (Get-UnreadableList $ResumeCheckpoint.Unreadable)) { $unreadable.Add($entry) }
         foreach ($folderName in $ResumeCheckpoint.CompletedFolders) { $completed.Add($folderName) }
         Write-Log ("Resuming: {0}/{1} folders already saved ({2} files). Completed folders will not be scanned again." -f $completed.Count, $folders.Count, $list.Count) 'Title'
-    } elseif ($OnCheckpoint) { $null = & $OnCheckpoint $folders $completed.ToArray() $list }
+        $rescan = @(@($ResumeCheckpoint.RescanFolders) | Where-Object { $_ })
+        if ($rescan.Count -gt 0) { Write-Log ("Reading again {0} saved folder(s) with unreadable file names: {1}" -f $rescan.Count, ($rescan -join ', ')) 'Warn' }
+    } elseif ($OnCheckpoint) { $null = & $OnCheckpoint $folders $completed.ToArray() $list $unreadable }
     for ($i = $completed.Count; $i -lt $folders.Count; $i++) {
         if (Test-Stop) { return $null }
         $fn = $folders[$i]
         Send-Progress 'Scan' ($i + 1) $folders.Count
-        $sub = Get-IPhoneSubFolder $fn
-        if (Test-Stop) { return $null }
-        if (-not $sub) {
-            if ($RequireComplete) { throw "Can't open $fn; the index was not saved." }
-            Write-Log "  Can't open $fn - skipped" 'Error'; continue
+        $read = Read-IPhoneFolderFiles $fn -RequireComplete:$RequireComplete
+        if ($null -eq $read -or (Test-Stop)) { return $null }
+        if ($read.Skipped) { continue }
+        if ($OnCheckpoint -and (Get-IPhoneState).Status -ne 'Ready') {
+            # The phone locked or disconnected while this folder was read, so its list may be
+            # incomplete. Drop it, wait for the phone and read the folder again instead of failing.
+            Write-Log "  The phone is not readable; $fn will be scanned again when it is back." 'Warn'
+            if (-not (Wait-IPhoneRoot)) { return $null }
+            $i--; continue
         }
-        $n = 0
-        $folderStart = $list.Count
-        $items = $sub.Items()
-        if ($RequireComplete -and $null -eq $items) { throw "Can't read $fn; the index was not saved." }
-        $entries = @($items)
-        if ($RequireComplete -and $entries.Count -ne $items.Count) { throw "Incomplete enumeration of $fn; the index was not saved." }
-        foreach ($it in $entries) {
-            if (Test-Stop) { return $null }
-            if ($it.IsFolder) { continue }
-            $list.Add([pscustomobject]@{ Folder = $fn; Name = (Get-ItemFileName $it); Size = (Get-ItemFileSize $it -RequireKnownSize:$RequireComplete) })
-            $n++
-        }
-        Write-Log ("  {0}: {1} files" -f $fn, $n)
-        if (Test-Stop) { return $null }
+        foreach ($file in $read.Files) { $list.Add($file) }
+        foreach ($entry in $read.Unreadable) { $unreadable.Add($entry) }
+        $note = if ($read.Unreadable.Count) { ", {0} with unreadable names" -f $read.Unreadable.Count } else { '' }
+        Write-Log ("  {0}: {1} files{2}" -f $fn, $read.Files.Count, $note)
         if ($OnCheckpoint) {
-            if ((Get-IPhoneState).Status -ne 'Ready') {
-                # The phone locked or disconnected while this folder was read, so its list may be
-                # incomplete. Drop it, wait for the phone and read the folder again instead of failing.
-                Write-Log "  The phone is not readable; $fn will be scanned again when it is back." 'Warn'
-                $list.RemoveRange($folderStart, $list.Count - $folderStart)
-                if (-not (Wait-IPhoneRoot)) { return $null }
-                $i--; continue
-            }
             $completed.Add($fn)
-            $null = & $OnCheckpoint $folders $completed.ToArray() $list
+            $null = & $OnCheckpoint $folders $completed.ToArray() $list $unreadable
+        }
+    }
+    if (Test-Stop) { return $null }
+
+    if ($unreadable.Count -gt 0) {
+        # A name can be missing only for a moment (e.g. a photo iOS is still saving). Read just the
+        # affected folders once more instead of failing or rebuilding the whole index.
+        $affected = @($unreadable | ForEach-Object { $_.Folder } | Select-Object -Unique)
+        Write-Log ("{0} files had unreadable names; reading {1} affected folder(s) again: {2}" -f $unreadable.Count, $affected.Count, ($affected -join ', ')) 'Warn'
+        foreach ($fn in $affected) {
+            $read = $null
+            try { $read = Read-IPhoneFolderFiles $fn -RequireComplete:$RequireComplete }
+            catch { Write-Log "  Could not read $fn again ($($_.Exception.Message)); keeping the first result." 'Warn'; continue }
+            if (Test-Stop) { return $null }
+            if ($null -eq $read -or $read.Skipped -or (Get-IPhoneState).Status -ne 'Ready') {
+                Write-Log "  Could not read $fn again; keeping the first result." 'Warn'; continue
+            }
+            # Rebuild in the original folder order with the fresh result for this folder.
+            $byFolder = @{}
+            foreach ($file in $list) {
+                if (-not $byFolder.ContainsKey($file.Folder)) { $byFolder[$file.Folder] = New-Object System.Collections.Generic.List[object] }
+                $byFolder[$file.Folder].Add($file)
+            }
+            $byFolder[$fn] = $read.Files
+            $rebuilt = New-Object System.Collections.Generic.List[object]
+            foreach ($folderName in $folders) { if ($byFolder.ContainsKey($folderName)) { foreach ($file in $byFolder[$folderName]) { $rebuilt.Add($file) } } }
+            $list = $rebuilt
+            $kept = New-Object System.Collections.Generic.List[object]
+            foreach ($entry in $unreadable) { if ($entry.Folder -cne $fn) { $kept.Add($entry) } }
+            foreach ($entry in $read.Unreadable) { $kept.Add($entry) }
+            $unreadable = $kept
+            $msg = if ($read.Unreadable.Count) { "  {0}: {1} names still unreadable." -f $fn, $read.Unreadable.Count } else { "  {0}: all names read on the second attempt." -f $fn }
+            Write-Log $msg
+            if ($OnCheckpoint) { $null = & $OnCheckpoint $folders $completed.ToArray() $list $unreadable }
         }
     }
     if (Test-Stop) { return $null }
     if ($RequireComplete -and (Get-IPhoneState).Status -ne 'Ready') { throw 'The phone disconnected before the scan completed; the index was not saved.' }
+    $script:LastScanUnreadable = $unreadable.ToArray()
+    if ($unreadable.Count -gt 0) {
+        Write-Log ("{0} files are left out because their names could not be read:" -f $unreadable.Count) 'Warn'
+        foreach ($entry in $unreadable) { Write-Log ("   {0}" -f (Format-UnreadableEntry $entry)) 'Warn' }
+    }
     , $list
 }
 
@@ -275,19 +401,26 @@ function Invoke-IPhoneCopy {
         [scriptblock]$Log,
         [scriptblock]$Progress,
         [scriptblock]$ShouldStop,
-        [AllowEmptyCollection()][object[]]$FileList
+        [AllowEmptyCollection()][object[]]$FileList,
+        # Files left out of the plan because their names could not be read (from the index or scan).
+        [AllowEmptyCollection()][object[]]$Unreadable
     )
     Initialize-Run $Destination $Log $Progress $ShouldStop
-    $result = [pscustomobject]@{ Total = 0; TotalBytes = 0.0; Copied = 0; Skipped = 0; Failed = @(); NotOnPhone = @(); Stopped = $false; Elapsed = [TimeSpan]::Zero }
+    $result = [pscustomobject]@{ Total = 0; TotalBytes = 0.0; Copied = 0; Skipped = 0; Failed = @(); NotOnPhone = @(); Unreadable = @(); Stopped = $false; Elapsed = [TimeSpan]::Zero }
     $failed = New-Object System.Collections.Generic.List[string]
     $notOnPhone = New-Object System.Collections.Generic.List[string]
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $sourceCache = @{}
+    $planReady = $false
     Set-KeepAwake $true
     try {
-        if ($PSBoundParameters.ContainsKey('FileList')) { $plan = $FileList }
-        else { Write-Log "Looking for the iPhone..." 'Title'; $plan = Get-IPhoneFileList }
+        if ($PSBoundParameters.ContainsKey('FileList')) { $plan = $FileList; $result.Unreadable = @(Get-UnreadableList $Unreadable) }
+        else {
+            Write-Log "Looking for the iPhone..." 'Title'; $plan = Get-IPhoneFileList
+            $result.Unreadable = @(Get-UnreadableList $script:LastScanUnreadable)
+        }
         if ($null -eq $plan) { $result.Stopped = $true; return $result }
+        $planReady = $true
         $result.Total = $plan.Count
         $result.TotalBytes = [double](($plan | Measure-Object Size -Sum).Sum)
         Write-Log ("Total in the file list: {0} files, {1}" -f $plan.Count, (Format-Size $result.TotalBytes)) 'Title'
@@ -374,13 +507,22 @@ function Invoke-IPhoneCopy {
         if ($result.Stopped) { Write-Log "Stopped. Run it again to continue where it left off." 'Warn' }
         Write-Log ("Copied now: {0}   Already there: {1}   Failed: {2}   Time: {3:hh\:mm\:ss}" -f $result.Copied, $result.Skipped, $failed.Count, $result.Elapsed) 'Title'
         if ($notOnPhone.Count -gt 0) { Write-Log ("No longer on the phone (skipped): {0}. Generate a new index to refresh the list." -f $notOnPhone.Count) 'Warn' }
+        $unreadableFile = Join-Path $Destination 'iphone-copy-unreadable.txt'
+        $partial = $result.Unreadable.Count -gt 0
+        if ($partial) {
+            try { Write-UnreadableReport $unreadableFile $result.Unreadable } catch {}
+            Write-Log ("PARTIAL BACKUP: {0} files on the phone could not be copied because their names could not be read. They are listed in {1}. Copy them with File Explorer, or generate a new index later and copy again." -f $result.Unreadable.Count, $unreadableFile) 'Error'
+        } elseif ($planReady -and -not $result.Stopped) {
+            Remove-Item -LiteralPath $unreadableFile -ErrorAction SilentlyContinue
+        }
         $failFile = Join-Path $Destination 'iphone-copy-failed.txt'
         if ($failed.Count -gt 0) {
             $failed | Set-Content -LiteralPath $failFile -Encoding UTF8
             Write-Log "Failed files are listed in $failFile - run the copy again, only missing files will be copied." 'Warn'
         } elseif (-not $result.Stopped) {
             Remove-Item -LiteralPath $failFile -ErrorAction SilentlyContinue
-            Write-Log "All files copied successfully." 'Ok'
+            if ($partial) { Write-Log "All files in the list copied, but the backup is PARTIAL (see above)." 'Warn' }
+            else { Write-Log "All files copied successfully." 'Ok' }
         }
     }
     $result
@@ -394,14 +536,15 @@ function Invoke-IPhoneVerify {
         [scriptblock]$Log,
         [scriptblock]$Progress,
         [scriptblock]$ShouldStop,
-        [AllowEmptyCollection()][object[]]$FileList
+        [AllowEmptyCollection()][object[]]$FileList,
+        [AllowEmptyCollection()][object[]]$Unreadable
     )
     Initialize-Run $Destination $Log $Progress $ShouldStop
-    $result = [pscustomobject]@{ Total = 0; TotalBytes = 0.0; Matching = 0; Missing = @(); WrongSize = @(); Stopped = $false }
+    $result = [pscustomobject]@{ Total = 0; TotalBytes = 0.0; Matching = 0; Missing = @(); WrongSize = @(); Unreadable = @(); Stopped = $false }
     Write-Log "Checking that every indexed file is in $Destination (nothing is copied)..." 'Title'
 
-    if ($PSBoundParameters.ContainsKey('FileList')) { $plan = $FileList }
-    else { $plan = Get-IPhoneFileList }
+    if ($PSBoundParameters.ContainsKey('FileList')) { $plan = $FileList; $result.Unreadable = @(Get-UnreadableList $Unreadable) }
+    else { $plan = Get-IPhoneFileList; $result.Unreadable = @(Get-UnreadableList $script:LastScanUnreadable) }
     if ($null -eq $plan) { $result.Stopped = $true; return $result }
     $result.Total = $plan.Count
     $result.TotalBytes = [double](($plan | Measure-Object Size -Sum).Sum)
@@ -437,6 +580,10 @@ function Invoke-IPhoneVerify {
     Write-Log ("Wrong size (incomplete): {0}" -f $wrong.Count) $lvl
     $wrong | Select-Object -First 50 | ForEach-Object { Write-Log "   WRONG SIZE  $_" 'Error' }
     if ($missing.Count + $wrong.Count -gt 100) { Write-Log "   (only the first 50 of each are listed)" 'Warn' }
+    if ($result.Unreadable.Count -gt 0) {
+        Write-Log ("Not checked, names unreadable on the phone: {0}. The backup is PARTIAL - copy these with File Explorer:" -f $result.Unreadable.Count) 'Error'
+        $result.Unreadable | Select-Object -First 50 | ForEach-Object { Write-Log ("   UNREADABLE  {0}" -f (Format-UnreadableEntry $_)) 'Error' }
+    }
     $typeText = ($types.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "{0} {1}" -f $_.Key.TrimStart('.'), $_.Value }) -join ', '
     Write-Log "File types: $typeText   (screenshots are PNG)"
     $result

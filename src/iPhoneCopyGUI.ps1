@@ -214,7 +214,15 @@ function Update-IndexStatus {
         if ($current.Data.ScanStartedAt) {
             $toolTip.SetToolTip($lblIndexInfo, "$($lblIndexInfo.Text) ($($current.Data.TotalBytes) bytes); scan started: $($current.Data.ScanStartedAt)")
         }
-        $lblIndexWarning.Text = 'Saved snapshot: photos taken later are not included. Clear the index or generate a new one to refresh.'
+        $unreadableCount = @(Get-UnreadableList $current.Data.Unreadable).Count
+        if ($unreadableCount -gt 0) {
+            $lblIndexInfo.Text += "   |   PARTIAL: $unreadableCount unreadable"
+            $lblIndexWarning.Text = "PARTIAL index: $unreadableCount files have unreadable names and will not be copied. Copy them with File Explorer."
+            $toolTip.SetToolTip($lblIndexWarning, ((@(Get-UnreadableList $current.Data.Unreadable) | Select-Object -First 20 | ForEach-Object { Format-UnreadableEntry $_ }) -join "`n"))
+        } else {
+            $lblIndexWarning.Text = 'Saved snapshot: photos taken later are not included. Clear the index or generate a new one to refresh.'
+            $toolTip.SetToolTip($lblIndexWarning, '')
+        }
     }
     $btnClearIndex.Enabled = -not $sync.Running -and $null -ne $current
 }
@@ -233,7 +241,9 @@ function Get-ScanStartChoice {
         if ($answer -eq 'Yes') { return 'Fresh' }
         return 'Cancel'
     }
-    $message = "Saved scan: $($checkpoint.DeviceName)`nStarted: $($checkpoint.StartedAt)`nCompleted folders: $($checkpoint.CompletedFolders.Count) / $($checkpoint.Folders.Count) ($($checkpoint.FileCount) files)`n`nYes: resume, skipping completed folders.`nNo: start fresh and replace saved scan progress.`nCancel: do nothing.`n`nResume only with the same iPhone. Added or changed photos in completed folders are not refreshed."
+    $rescan = @(@($checkpoint.RescanFolders) | Where-Object { $_ })
+    $rescanText = if ($rescan.Count) { "`nFolders with unreadable file names, read again on resume: $($rescan -join ', ')" } else { '' }
+    $message = "Saved scan: $($checkpoint.DeviceName)`nStarted: $($checkpoint.StartedAt)`nCompleted folders: $($checkpoint.CompletedFolders.Count) / $($checkpoint.Folders.Count) ($($checkpoint.FileCount) files)$rescanText`n`nYes: resume, skipping completed folders.`nNo: start fresh and replace saved scan progress.`nCancel: do nothing.`n`nResume only with the same iPhone. Added or changed photos in completed folders are not refreshed."
     $answer = [Windows.Forms.MessageBox]::Show($message, 'Resume index scan?', 'YesNoCancel', 'Question')
     if ($answer -eq 'Yes') { return 'Resume' }
     if ($answer -eq 'No') { return 'Fresh' }
@@ -328,15 +338,30 @@ function Complete-Worker {
     if (-not $r) { $lblStatus.Text = 'Stopped because of an error - see the log below.'; return }
     if ($r.Stopped) { $lblStatus.Text = 'Stopped. Completed scan folders and any loaded index are kept. Generate Index to resume.'; return }
 
+    $unreadable = @(Get-UnreadableList $r.Unreadable)
+    $unreadableText = ''
+    if ($unreadable.Count -gt 0) {
+        $shown = (@($unreadable | Select-Object -First 10 | ForEach-Object { Format-UnreadableEntry $_ }) -join "`n")
+        $more = if ($unreadable.Count -gt 10) { "`n(and $($unreadable.Count - 10) more, see the log)" } else { '' }
+        $unreadableText = "$($unreadable.Count) files on the phone have names that could not be read, so they are not in the list and were not copied:`n$shown$more`n`nCopy them with File Explorer, or generate a new index later."
+    }
+
     if ($sync.Mode -eq 'Generate') {
         $progressBar.Value = 1000
         $lblStatus.Text = "Index saved and loaded: $($r.Total) files ($(Format-Size $r.TotalBytes)). No files copied."
+        if ($unreadable.Count -gt 0) {
+            $lblStatus.Text = "PARTIAL index saved and loaded: $($r.Total) files, $($unreadable.Count) unreadable (see the log). No files copied."
+            [Windows.Forms.MessageBox]::Show("The index was saved, but it is PARTIAL.`n`n$unreadableText", 'DCIM Rescue', 'OK', 'Warning') | Out-Null
+        }
         return
     }
 
     if ($sync.Mode -eq 'Copy') {
         $progressBar.Value = 1000
-        if ($r.Failed.Count -eq 0) {
+        if ($r.Failed.Count -eq 0 -and $unreadable.Count -gt 0) {
+            $lblStatus.Text = "PARTIAL backup: $($r.Total) listed files are done, but $($unreadable.Count) files with unreadable names were not copied."
+            [Windows.Forms.MessageBox]::Show("Every file in the list is in the folder, but the backup is PARTIAL.`n`n$unreadableText`n`nThe list is also saved as iphone-copy-unreadable.txt in the backup folder.", 'DCIM Rescue', 'OK', 'Warning') | Out-Null
+        } elseif ($r.Failed.Count -eq 0) {
             $gone = @($r.NotOnPhone).Count
             $goneText = if ($gone) { "`nNo longer on the phone (skipped): $gone" } else { '' }
             $lblStatus.Text = if ($gone) { "Done! $gone indexed files are no longer on the phone - generate a new index to refresh." } else { "Done! All $($r.Total) files are in the folder ($(Format-Size $r.TotalBytes))." }
@@ -349,7 +374,10 @@ function Complete-Worker {
     } else {
         $bad = $r.Missing.Count + $r.WrongSize.Count
         $progressBar.Value = 1000
-        if ($bad -eq 0) {
+        if ($bad -eq 0 -and $unreadable.Count -gt 0) {
+            $lblStatus.Text = "All $($r.Total) listed files match, but the backup is PARTIAL: $($unreadable.Count) files with unreadable names are missing."
+            [Windows.Forms.MessageBox]::Show("All $($r.Total) files in the list are in the folder with the correct size, but the backup is PARTIAL.`n`n$unreadableText", 'DCIM Rescue', 'OK', 'Warning') | Out-Null
+        } elseif ($bad -eq 0) {
             $lblStatus.Text = "Everything matches: all $($r.Total) indexed files are in the folder."
             [Windows.Forms.MessageBox]::Show("Everything in the index matches!`n`nAll $($r.Total) indexed files ($(Format-Size $r.TotalBytes)) are in the folder with the correct size.`n`nPhotos added or changed after index generation are not checked.", 'DCIM Rescue', 'OK', 'Information') | Out-Null
         } else {
