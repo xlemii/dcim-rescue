@@ -80,7 +80,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -STA -File src\iPhoneCopy.ps1 -Lis
 | `-Verify` | | Compare only, do not copy |
 | `-ListOnly` | | List files and total size only |
 
-The exit code is `0` on success and `1` if any file failed or is missing.
+The exit code is `0` on success and `1` if any file failed, is missing, or could not be listed
+because its name was unreadable (partial backup).
 
 ## Troubleshooting
 
@@ -96,6 +97,13 @@ many photos are only in iCloud and the phone does not provide them over USB. Swi
 **"Can't see the iPhone's photos."**
 Unlock the phone and confirm **Trust**. If the phone does not appear in File Explorer, install
 Apple Devices and reconnect the cable.
+
+**"Partial backup" or "names could not be read".**
+Sometimes Windows reports a file on the phone without a usable name (often a photo iOS is
+still saving). DCIM Rescue reads such files again, and if the name is still unreadable it copies
+everything else and lists the left-out files (folder, size, reason) in the log and in
+`iphone-copy-unreadable.txt` in the backup folder. Copy those with File Explorer, or generate
+a new index later. Details: [docs/indexes.md](docs/indexes.md#unreadable-file-names).
 
 **HEIC or MOV files don't open.**
 Install **HEIF Image Extensions** and **HEVC Video Extensions** from the Microsoft Store.
