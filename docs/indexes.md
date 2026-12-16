@@ -58,6 +58,29 @@ missing/incomplete files and reads the relevant phone folders on demand. The exi
 checks, skip-completed-files behavior, retries and reconnection logic remain in use.
 The BAT launcher and command-line entry point are unchanged; manual index controls are in the GUI.
 
+## Unreadable file names
+
+Windows sometimes reports a file on the phone with an empty name, or with a name that cannot be
+used safely on Windows (reserved names such as `CON`, invalid characters, a trailing period or
+space, a duplicate in the same folder). Such a name is never used as a path below the destination.
+
+- While scanning, the name is read from `System.FileName`, the item name and the last part of
+  `System.ItemPathDisplay`, and read again after short pauses if none is usable.
+- At the end of the scan, only the folders with such files are read once more, because a name
+  is often missing just for a moment (e.g. photos iOS is still saving).
+- Files whose names are still unusable are left out of the plan instead of failing the whole
+  scan. Each one is logged with its folder, size and reason. The index is saved as **partial**:
+  the JSON gets an optional `Unreadable` list (`Folder`, `Name`, `Size`, `Reason`) that is
+  shown in the window and is never used for copying. Complete indexes do not contain this field.
+- Copying and checking a partial index process all other files, then report a **PARTIAL
+  BACKUP** instead of "All files copied successfully". The left-out files are listed in
+  `iphone-copy-unreadable.txt` in the backup folder; the file is removed after a later
+  complete copy. Copy those files with File Explorer, or generate a new index later.
+- Scan progress saved by an older version with such names no longer blocks the scan. On resume,
+  only the affected folders are read again; all other completed folders are reused.
+- **Load Index** still rejects a full index with an unsafe name in `Files`. The error names the
+  folder, file, size and reason.
+
 ## Copy performance and remaining time
 
 With a loaded index, copying reuses phone folder references within the current run and tries

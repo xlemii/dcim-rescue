@@ -29,10 +29,10 @@ $progress = {
 if ($Verify) {
     $r = Invoke-IPhoneVerify -Destination $Destination -Log $log -Progress $progress
     Write-Progress -Activity 'Copying from iPhone' -Completed
-    if ($r.Stopped -or $r.Missing.Count -or $r.WrongSize.Count) { exit 1 }
+    if ($r.Stopped -or $r.Missing.Count -or $r.WrongSize.Count -or $r.Unreadable.Count) { exit 1 }
 } else {
     $r = Invoke-IPhoneCopy -Destination $Destination -MaxRetries $MaxRetries -StallSeconds $StallSeconds -ListOnly:$ListOnly -Log $log -Progress $progress
     Write-Progress -Activity 'Copying from iPhone' -Completed
-    if ($r.Stopped -or $r.Failed.Count) { exit 1 }
+    if ($r.Stopped -or $r.Failed.Count -or $r.Unreadable.Count) { exit 1 }
 }
 exit 0
