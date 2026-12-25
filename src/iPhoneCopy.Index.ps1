@@ -350,6 +350,7 @@ function Invoke-IndexedTask {
         [scriptblock]$Log,
         [scriptblock]$Progress,
         [scriptblock]$ShouldStop,
+        [AllowNull()][string[]]$CopyFolders,
         [switch]$FreshScan
     )
     $script:LogSink = $Log; $script:ProgressSink = $Progress; $script:StopCheck = $ShouldStop
@@ -389,6 +390,28 @@ function Invoke-IndexedTask {
         Destination = $Destination; FileList = $index.Data.Files
         Unreadable = @(Get-UnreadableList $index.Data.Unreadable)
         Log = $Log; Progress = $Progress; ShouldStop = $ShouldStop
+    }
+    if ($null -ne $CopyFolders) {
+        if ($Mode -ne 'Copy') { throw 'Folder selection is supported only when copying.' }
+        if ($CopyFolders.Count -eq 0) { throw 'Select at least one folder to copy.' }
+
+        $availableFolders = @{}
+        foreach ($file in $index.Data.Files) { $availableFolders[[string]$file.Folder] = $true }
+        $selectedFolders = @{}
+        foreach ($folder in $CopyFolders) {
+            if (-not $availableFolders.ContainsKey($folder)) { throw "The selected folder '$folder' is not in the active index." }
+            $selectedFolders[$folder] = $true
+        }
+
+        $selectedFiles = @($index.Data.Files | Where-Object { $selectedFolders.ContainsKey([string]$_.Folder) })
+        if ($selectedFiles.Count -eq 0) { throw 'The selected folders contain no indexed files.' }
+        $argsForRun.FileList = $selectedFiles
+        $argsForRun.Unreadable = @(Get-UnreadableList $index.Data.Unreadable |
+            Where-Object { $selectedFolders.ContainsKey([string]$_.Folder) })
+        $argsForRun.UnreadableReport = @(Get-UnreadableList $index.Data.Unreadable)
+        $argsForRun.PreserveUnreadableReport = $true
+        Write-Log ("Copying selected folders: {0} of {1} folders, {2} files." -f
+            $selectedFolders.Count, $availableFolders.Count, $selectedFiles.Count) 'Title'
     }
     if ($Mode -eq 'Verify') { Invoke-IPhoneVerify @argsForRun }
     else { Invoke-IPhoneCopy @argsForRun -MaxRetries $MaxRetries }

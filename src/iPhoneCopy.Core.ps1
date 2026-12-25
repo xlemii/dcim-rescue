@@ -403,7 +403,9 @@ function Invoke-IPhoneCopy {
         [scriptblock]$ShouldStop,
         [AllowEmptyCollection()][object[]]$FileList,
         # Files left out of the plan because their names could not be read (from the index or scan).
-        [AllowEmptyCollection()][object[]]$Unreadable
+        [AllowEmptyCollection()][object[]]$Unreadable,
+        [AllowEmptyCollection()][object[]]$UnreadableReport,
+        [switch]$PreserveUnreadableReport
     )
     Initialize-Run $Destination $Log $Progress $ShouldStop
     $result = [pscustomobject]@{ Total = 0; TotalBytes = 0.0; Copied = 0; Skipped = 0; Failed = @(); NotOnPhone = @(); Unreadable = @(); Stopped = $false; Elapsed = [TimeSpan]::Zero }
@@ -510,9 +512,10 @@ function Invoke-IPhoneCopy {
         $unreadableFile = Join-Path $Destination 'iphone-copy-unreadable.txt'
         $partial = $result.Unreadable.Count -gt 0
         if ($partial) {
-            try { Write-UnreadableReport $unreadableFile $result.Unreadable } catch {}
-            Write-Log ("PARTIAL BACKUP: {0} files on the phone could not be copied because their names could not be read. They are listed in {1}. Copy them with File Explorer, or generate a new index later and copy again." -f $result.Unreadable.Count, $unreadableFile) 'Error'
-        } elseif ($planReady -and -not $result.Stopped) {
+            $reportEntries = if ($PSBoundParameters.ContainsKey('UnreadableReport')) { @(Get-UnreadableList $UnreadableReport) } else { $result.Unreadable }
+            try { Write-UnreadableReport $unreadableFile $reportEntries } catch {}
+            Write-Log ("PARTIAL BACKUP: {0} files on the phone could not be copied because their names could not be read. They are listed in {1}. Copy them with File Explorer, or generate a new index later and copy again." -f $reportEntries.Count, $unreadableFile) 'Error'
+        } elseif ($planReady -and -not $result.Stopped -and -not $PreserveUnreadableReport) {
             Remove-Item -LiteralPath $unreadableFile -ErrorAction SilentlyContinue
         }
         $failFile = Join-Path $Destination 'iphone-copy-failed.txt'
