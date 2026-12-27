@@ -404,8 +404,10 @@ function Invoke-IPhoneCopy {
         [AllowEmptyCollection()][object[]]$FileList,
         # Files left out of the plan because their names could not be read (from the index or scan).
         [AllowEmptyCollection()][object[]]$Unreadable,
+        # Every unreadable file in the index, for the report, when FileList covers only some folders.
         [AllowEmptyCollection()][object[]]$UnreadableReport,
-        [switch]$PreserveUnreadableReport
+        # FileList covers only some folders: keep what earlier runs reported about the others.
+        [switch]$PreserveOtherReports
     )
     Initialize-Run $Destination $Log $Progress $ShouldStop
     $result = [pscustomobject]@{ Total = 0; TotalBytes = 0.0; Copied = 0; Skipped = 0; Failed = @(); NotOnPhone = @(); Unreadable = @(); Stopped = $false; Elapsed = [TimeSpan]::Zero }
@@ -514,16 +516,29 @@ function Invoke-IPhoneCopy {
         if ($partial) {
             $reportEntries = if ($PSBoundParameters.ContainsKey('UnreadableReport')) { @(Get-UnreadableList $UnreadableReport) } else { $result.Unreadable }
             try { Write-UnreadableReport $unreadableFile $reportEntries } catch {}
-            Write-Log ("PARTIAL BACKUP: {0} files on the phone could not be copied because their names could not be read. They are listed in {1}. Copy them with File Explorer, or generate a new index later and copy again." -f $reportEntries.Count, $unreadableFile) 'Error'
-        } elseif ($planReady -and -not $result.Stopped -and -not $PreserveUnreadableReport) {
+            Write-Log ("PARTIAL BACKUP: {0} files on the phone could not be copied because their names could not be read. They are listed in {1}. Copy them with File Explorer, or generate a new index later and copy again." -f $result.Unreadable.Count, $unreadableFile) 'Error'
+        } elseif ($planReady -and -not $result.Stopped -and -not $PreserveOtherReports) {
             Remove-Item -LiteralPath $unreadableFile -ErrorAction SilentlyContinue
         }
         $failFile = Join-Path $Destination 'iphone-copy-failed.txt'
+        $otherFailed = @()
+        $canClearFailFile = $true
+        if ($PreserveOtherReports -and (Test-Path -LiteralPath $failFile)) {
+            $planFolders = @{}
+            foreach ($f in $plan) { $planFolders[[string]$f.Folder] = $true }
+            try {
+                $otherFailed = @(Get-Content -LiteralPath $failFile -Encoding UTF8 -ErrorAction Stop |
+                    Where-Object { $_ -and -not $planFolders.ContainsKey(($_ -split '\\', 2)[0]) })
+            } catch { $canClearFailFile = $false }
+        }
         if ($failed.Count -gt 0) {
-            $failed | Set-Content -LiteralPath $failFile -Encoding UTF8
+            @($otherFailed) + $failed.ToArray() | Set-Content -LiteralPath $failFile -Encoding UTF8
             Write-Log "Failed files are listed in $failFile - run the copy again, only missing files will be copied." 'Warn'
         } elseif (-not $result.Stopped) {
-            Remove-Item -LiteralPath $failFile -ErrorAction SilentlyContinue
+            if ($otherFailed.Count -gt 0) {
+                $otherFailed | Set-Content -LiteralPath $failFile -Encoding UTF8
+                Write-Log ("{0} files from folders not selected now failed in an earlier copy. They are still listed in {1}." -f $otherFailed.Count, $failFile) 'Warn'
+            } elseif ($canClearFailFile) { Remove-Item -LiteralPath $failFile -ErrorAction SilentlyContinue }
             if ($partial) { Write-Log "All files in the list copied, but the backup is PARTIAL (see above)." 'Warn' }
             else { Write-Log "All files copied successfully." 'Ok' }
         }
