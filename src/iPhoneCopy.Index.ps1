@@ -409,7 +409,7 @@ function Invoke-IndexedTask {
         $argsForRun.Unreadable = @(Get-UnreadableList $index.Data.Unreadable |
             Where-Object { $selectedFolders.ContainsKey([string]$_.Folder) })
         $argsForRun.UnreadableReport = @(Get-UnreadableList $index.Data.Unreadable)
-        $argsForRun.PreserveUnreadableReport = $true
+        $argsForRun.PreserveOtherReports = $true
         Write-Log ("Copying selected folders: {0} of {1} folders, {2} files." -f
             $selectedFolders.Count, $availableFolders.Count, $selectedFiles.Count) 'Title'
     }

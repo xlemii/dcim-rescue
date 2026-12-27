@@ -142,6 +142,42 @@ Test-Case 'Selected indexed folders limit copying and unreadable reporting to th
     Assert ($result.Total -eq 2 -and $result.Copied -eq 2 -and $result.Unreadable.Count -eq 1) 'Copy did not include the selected folder unreadable report.'
     Assert ((Get-Content -LiteralPath (Join-Path $script:Destination 'iphone-copy-unreadable.txt') -Raw) -match '202612_a') 'Selected unreadable files were not reported.'
 }
+Test-Case 'Selected folders keep failures of other folders in the failed-files list' {
+    Reset-Fixture
+    New-Item -ItemType Directory -Path $script:Destination -Force | Out-Null
+    $failPath = Join-Path $script:Destination 'iphone-copy-failed.txt'
+    Set-Content -LiteralPath $failPath -Value @('202612_a\ONE.JPG', '202612_b\THREE.JPG') -Encoding UTF8
+    $result = Invoke-TestTask -CopyFolders @('202612_b')
+    Assert ($result.Copied -eq 1 -and $result.Failed.Count -eq 0) 'Selected folder was not copied.'
+    Assert ((@(Get-Content -LiteralPath $failPath -Encoding UTF8) -join '|') -eq '202612_a\ONE.JPG') 'Failures of an unselected folder were lost, or fixed ones were kept.'
+
+    $script:FailTransfers = 1
+    Remove-Item -LiteralPath (Join-Path $script:Destination '202612_b\THREE.JPG')
+    $result = Invoke-TestTask -CopyFolders @('202612_b') -MaxRetries 1
+    Assert ($result.Failed.Count -eq 1) 'The simulated transfer did not fail.'
+    Assert ((@(Get-Content -LiteralPath $failPath -Encoding UTF8) -join '|') -eq '202612_a\ONE.JPG|202612_b\THREE.JPG') 'New and earlier failures were not merged.'
+
+    $result = Invoke-TestTask
+    Assert ($result.Failed.Count -eq 0 -and -not (Test-Path -LiteralPath $failPath)) 'A complete copy did not clear the failed-files list.'
+}
+$guiAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $SourceDirectory 'iPhoneCopyGUI.ps1'), [ref]$tokens, [ref]$errors)
+Assert ($errors.Count -eq 0) 'GUI syntax error.'
+$guiAst.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in 'Get-VerifyAdvice', 'Get-KeptFolderSelection' } |
+    ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }
+Test-Case 'Check advice mentions problems outside the selected folders' {
+    $bad = @('a\1.JPG', 'b\2.JPG')
+    Assert ((Get-VerifyAdvice $bad $null) -like 'Press "Start copying"*') 'Advice changed when all folders are selected.'
+    Assert ((Get-VerifyAdvice $bad ([string[]]@('a', 'b'))) -like 'Press "Start copying"*') 'Advice changed when every problem is in a selected folder.'
+    Assert ((Get-VerifyAdvice $bad ([string[]]@('a'))) -like '1 of them are in folders*') 'Unselected problems were not counted.'
+    Assert ((Get-VerifyAdvice $bad ([string[]]@('c'))) -like 'All of them*') 'Advice suggests a copy that cannot help.'
+}
+Test-Case 'Folder selection survives a rescan and drops folders no longer in the index' {
+    Assert ($null -eq (Get-KeptFolderSelection $null @('a', 'b'))) 'All folders must stay all folders.'
+    Assert (((Get-KeptFolderSelection @('a', 'x') @('a', 'b')) -join '|') -eq 'a') 'Selection was not kept.'
+    Assert ($null -eq (Get-KeptFolderSelection @('a', 'b') @('a', 'b'))) 'A full selection must mean all folders.'
+    $none = Get-KeptFolderSelection @('x') @('a', 'b')
+    Assert ($null -ne $none -and $none.Count -eq 0) 'A vanished selection must not turn into all folders.'
+}
 Test-Case 'Empty folder selection is rejected instead of copying the full index' {
     Reset-Fixture
     $rejected = $false

@@ -193,6 +193,23 @@ function Get-IndexFolders($Index) {
     @($Index.Data.Files | ForEach-Object { [string]$_.Folder } | Sort-Object -Unique)
 }
 
+function Get-KeptFolderSelection([string[]]$Selected, [string[]]$Folders) {
+    # Carries a selection over to a rescanned index. $null means all folders.
+    if ($null -eq $Selected) { return $null }
+    $kept = [string[]]@($Selected | Where-Object { $Folders -contains $_ })
+    if ($kept.Count -eq $Folders.Count) { return $null }
+    , $kept
+}
+
+function Get-VerifyAdvice([string[]]$BadFiles, $Selected) {
+    # "Start copying" fixes only the selected folders, so say when some problems are outside them.
+    $outside = 0
+    if ($null -ne $Selected) { $outside = @($BadFiles | Where-Object { $Selected -notcontains ($_ -split '\\', 2)[0] }).Count }
+    if ($outside -eq 0) { return 'Press "Start copying" - it will copy only those.' }
+    if ($outside -eq $BadFiles.Count) { return 'All of them are in folders you have not selected. To copy them, select their folders with "Folders..." first.' }
+    "$outside of them are in folders you have not selected. ""Start copying"" will copy only the rest; to copy all of them, select their folders with ""Folders..."" first."
+}
+
 function Show-FolderSelectionDialog {
     if ($null -eq $sync.Index) { return }
     $folders = @(Get-IndexFolders $sync.Index)
@@ -268,9 +285,12 @@ function Set-Busy([bool]$Busy) {
     $btnCopy.BackColor = if ($Busy) { [Drawing.Color]::FromArgb(160, 190, 230) } else { $C.Accent }
 }
 
-function Update-IndexStatus {
+function Update-IndexStatus([switch]$KeepSelection) {
     $current = $sync.Index
-    if (-not [object]::ReferenceEquals($script:displayedIndex, $current)) { $script:selectedFolders = $null }
+    if (-not [object]::ReferenceEquals($script:displayedIndex, $current)) {
+        # A rescan replaces the index of the same phone, so the folder selection still applies.
+        $script:selectedFolders = if ($KeepSelection -and $null -ne $current) { Get-KeptFolderSelection $script:selectedFolders (Get-IndexFolders $current) } else { $null }
+    }
     $script:displayedIndex = $current
     if ($null -eq $current) {
         $lblIndexFile.Text = 'No index loaded. Copy and check scan the phone fresh every time.'
@@ -424,7 +444,7 @@ function Complete-Worker {
     $script:worker.PS.Dispose(); $script:worker.RS.Dispose()
     $script:worker = $null
     Set-Busy $false
-    Update-IndexStatus
+    Update-IndexStatus -KeepSelection:($sync.Mode -eq 'Rescan')
     Update-ScanCheckpointStatus
     $progressBar.Style = 'Continuous'
 
@@ -473,7 +493,8 @@ function Complete-Worker {
             $gone = @($r.NotOnPhone).Count
             $goneText = if ($gone) { "`nNo longer on the phone (skipped): $gone" } else { '' }
             $lblStatus.Text = if ($gone) { "Done! $gone indexed files are no longer on the phone - generate a new index to refresh." } else { "Done! All $($r.Total) files are in the folder ($(Format-Size $r.TotalBytes))." }
-            [Windows.Forms.MessageBox]::Show("Done!`n`nFiles in the selected folders: $($r.Total) ($(Format-Size $r.TotalBytes))`nCopied now: $($r.Copied)`nAlready there: $($r.Skipped)$goneText`nFailed: 0", 'DCIM Rescue', 'OK', 'Information') | Out-Null
+            $listText = if ($null -eq $script:selectedFolders) { 'Files in the list' } else { 'Files in the selected folders' }
+            [Windows.Forms.MessageBox]::Show("Done!`n`n${listText}: $($r.Total) ($(Format-Size $r.TotalBytes))`nCopied now: $($r.Copied)`nAlready there: $($r.Skipped)$goneText`nFailed: 0", 'DCIM Rescue', 'OK', 'Information') | Out-Null
         } else {
             $lblStatus.Text = "$($r.Failed.Count) files failed. Press ""Start copying"" again - only missing files will be copied."
             [Windows.Forms.MessageBox]::Show("$($r.Failed.Count) files could not be copied even after retries.`n`nMake sure the phone stays unlocked and press ""Start copying"" again - only the missing files will be copied.", 'DCIM Rescue', 'OK', 'Warning') | Out-Null
@@ -489,8 +510,9 @@ function Complete-Worker {
             $lblStatus.Text = "Everything matches: all $($r.Total) indexed files are in the folder."
             [Windows.Forms.MessageBox]::Show("Everything in the index matches!`n`nAll $($r.Total) indexed files ($(Format-Size $r.TotalBytes)) are in the folder with the correct size.`n`nPhotos added or changed after index generation are not checked.", 'DCIM Rescue', 'OK', 'Information') | Out-Null
         } else {
-            $lblStatus.Text = "$bad files are missing or incomplete. Press ""Start copying"" to fix them."
-            [Windows.Forms.MessageBox]::Show("$($r.Missing.Count) files are missing and $($r.WrongSize.Count) are incomplete.`n`nPress ""Start copying"" - it will copy only those.", 'DCIM Rescue', 'OK', 'Warning') | Out-Null
+            $advice = Get-VerifyAdvice (@($r.Missing) + @($r.WrongSize)) $script:selectedFolders
+            $lblStatus.Text = if ($advice -like 'Press*') { "$bad files are missing or incomplete. Press ""Start copying"" to fix them." } else { "$bad files are missing or incomplete, some in folders you have not selected." }
+            [Windows.Forms.MessageBox]::Show("$($r.Missing.Count) files are missing and $($r.WrongSize.Count) are incomplete.`n`n$advice", 'DCIM Rescue', 'OK', 'Warning') | Out-Null
         }
     }
 }
@@ -556,7 +578,7 @@ $btnOpen.Add_Click({
 $uiTimer = New-Object Windows.Forms.Timer
 $uiTimer.Interval = 250
 $uiTimer.Add_Tick({
-    if (-not [object]::ReferenceEquals($script:displayedIndex, $sync.Index)) { Update-IndexStatus }
+    if (-not [object]::ReferenceEquals($script:displayedIndex, $sync.Index)) { Update-IndexStatus -KeepSelection:($script:worker -and $sync.Mode -eq 'Rescan') }
     $entry = $null; $n = 0
     while ($n -lt 400 -and $sync.Queue.TryDequeue([ref]$entry)) { Add-LogLine $entry[0] $entry[1]; $n++ }
     if ($n -gt 0) { $rtbLog.ScrollToCaret() }
