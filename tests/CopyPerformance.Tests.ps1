@@ -100,8 +100,13 @@ function Copy-IPhoneItem($Item, [string]$DestDir, [string]$Target, [uint64]$Expe
     if ($script:StopAfterTransfer) { $script:StopRequested = $true; return 'Stopped' }
     'Ok'
 }
-function Invoke-TestTask([string]$Mode = 'Copy', [int]$MaxRetries = 3) {
-    Invoke-IndexedTask -Mode $Mode -State $script:State -IndexDirectory $WorkDirectory -Destination $script:Destination -MaxRetries $MaxRetries -ShouldStop { $script:StopRequested }
+function Invoke-TestTask([string]$Mode = 'Copy', [int]$MaxRetries = 3, [AllowNull()][string[]]$CopyFolders = $null) {
+    $arguments = @{
+        Mode = $Mode; State = $script:State; IndexDirectory = $WorkDirectory
+        Destination = $script:Destination; MaxRetries = $MaxRetries; ShouldStop = { $script:StopRequested }
+    }
+    if ($PSBoundParameters.ContainsKey('CopyFolders')) { $arguments.CopyFolders = $CopyFolders }
+    Invoke-IndexedTask @arguments
 }
 
 Test-Case 'Old JSON copies across folders without full source-folder enumeration or repeated discovery' {
@@ -115,6 +120,34 @@ Test-Case 'Old JSON copies across folders without full source-folder enumeration
     $result = Invoke-TestTask
     Assert ($result.Skipped -eq 3 -and $script:Transfers -eq 3) 'Completed files were transferred again.'
     Assert ((Invoke-TestTask Verify).Matching -eq 3) 'Loaded-index verification failed.'
+}
+Test-Case 'Selected indexed folders limit copying and unreadable reporting to that selection' {
+    Reset-Fixture
+    $script:State.Index.Data | Add-Member -NotePropertyName Unreadable -NotePropertyValue @([pscustomobject]@{
+        Folder = '202612_a'; Name = ''; Size = 4; Reason = 'name unavailable'
+    })
+    New-Item -ItemType Directory -Path $script:Destination -Force | Out-Null
+    $reportPath = Join-Path $script:Destination 'iphone-copy-unreadable.txt'
+    Set-Content -LiteralPath $reportPath -Value 'existing unreadable report'
+    $result = Invoke-TestTask -CopyFolders @('202612_b')
+    Assert ($result.Total -eq 1 -and $result.Copied -eq 1 -and $result.Unreadable.Count -eq 0) 'Copy included files or unreadable entries outside the selected folder.'
+    Assert ($script:FolderA.Lookups -eq 0 -and $script:FolderB.Lookups -eq 1) 'Copy accessed an unselected source folder.'
+    Assert ((Get-Content -LiteralPath $reportPath -Raw).Trim() -eq 'existing unreadable report') 'A selective copy removed an unreadable report from an earlier run.'
+
+    Reset-Fixture
+    $script:State.Index.Data | Add-Member -NotePropertyName Unreadable -NotePropertyValue @([pscustomobject]@{
+        Folder = '202612_a'; Name = ''; Size = 4; Reason = 'name unavailable'
+    })
+    $result = Invoke-TestTask -CopyFolders @('202612_a')
+    Assert ($result.Total -eq 2 -and $result.Copied -eq 2 -and $result.Unreadable.Count -eq 1) 'Copy did not include the selected folder unreadable report.'
+    Assert ((Get-Content -LiteralPath (Join-Path $script:Destination 'iphone-copy-unreadable.txt') -Raw) -match '202612_a') 'Selected unreadable files were not reported.'
+}
+Test-Case 'Empty folder selection is rejected instead of copying the full index' {
+    Reset-Fixture
+    $rejected = $false
+    try { $null = Invoke-TestTask -CopyFolders ([string[]]@()) } catch { $rejected = $true }
+    Assert $rejected 'An empty selection was treated as all indexed folders.'
+    Assert ($script:Transfers -eq 0) 'An empty selection started copying.'
 }
 Test-Case 'Unsupported, null, wrong-name and folder lookup results fall back once per source folder' {
     foreach ($lookup in @('Throw', 'Null', 'Wrong', 'Folder')) {

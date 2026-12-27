@@ -15,6 +15,8 @@
 - **Start copying** and **Check the copy** use the active index only if you generated or loaded
   one. Otherwise they scan the phone fresh every time (the scan is still saved and resumable),
   so photos taken in the meantime are never silently missed. **Stop** keeps a loaded index.
+- With an index loaded, **Folders...** lets you choose which folders **Start copying** processes;
+  all folders are selected by default. **Check the copy** still checks the entire index.
 - The window shows the filename, generation time, file count and total size. Saved indexes
   are snapshots: photos added or changed later may be absent or out of date. Generate a new
   index when needed. Select the correct index yourself; there is no automatic phone matching

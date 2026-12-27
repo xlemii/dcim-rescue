@@ -43,6 +43,9 @@ moves on.
 4. Choose a destination folder and click **Start copying**.
 5. When it finishes, click **Check the copy** to compare the folder with the phone.
 
+With a loaded index, click **Folders...** to choose which indexed folders to copy; all folders
+are selected by default. **Check the copy** always checks the entire index.
+
 If any files fail, click **Start copying** again. Only missing or incomplete files will be copied.
 
 Recommended iPhone settings for large transfers:

@@ -147,6 +147,9 @@ $btnVerify.Text = 'Check the copy'
 $btnStop = Add-Control (New-Object Windows.Forms.Button) 370 392 100 42
 $btnStop.Text = 'Stop'
 $btnStop.Enabled = $false
+$btnFolders = Add-Control (New-Object Windows.Forms.Button) 480 392 110 42
+$btnFolders.Text = 'Folders...'
+$btnFolders.Enabled = $false
 $btnOpen = Add-Control (New-Object Windows.Forms.Button) 600 392 140 42 $form 'Top, Right'
 $btnOpen.Text = 'Open folder'
 
@@ -169,6 +172,7 @@ $toolTip.SetToolTip($btnVerify, 'Compares the current index with the folder (nam
 $toolTip.SetToolTip($btnGenerateIndex, 'Scans or resumes saved progress. Each complete folder is saved on the PC. A full JSON index is published only after the scan finishes.')
 $toolTip.SetToolTip($btnLoadIndex, 'Choose a saved JSON index. You are responsible for selecting the correct phone/library.')
 $toolTip.SetToolTip($btnClearIndex, 'Clears the active index only. Saved JSON files are kept.')
+$toolTip.SetToolTip($btnFolders, 'Choose which indexed folders Start copying will copy. Check the copy still checks the entire index.')
 $toolTip.SetToolTip($btnRescanUnreadable, 'Reads again only the phone folders with unreadable file names and saves a new index. Other folders are not rescanned; the old index file is kept.')
 $toolTip.SetToolTip($numRetries, 'How many times to retry a file that fails (e.g. the phone locked or the cable wiggled).')
 
@@ -185,6 +189,66 @@ function Add-LogLine([string]$Line, [string]$Level) {
     $rtbLog.AppendText($Line + "`r`n")
 }
 
+function Get-IndexFolders($Index) {
+    @($Index.Data.Files | ForEach-Object { [string]$_.Folder } | Sort-Object -Unique)
+}
+
+function Show-FolderSelectionDialog {
+    if ($null -eq $sync.Index) { return }
+    $folders = @(Get-IndexFolders $sync.Index)
+    if ($folders.Count -eq 0) { return }
+
+    $dialog = New-Object Windows.Forms.Form
+    $dialog.Text = 'Choose folders to copy'
+    $dialog.ClientSize = New-Object Drawing.Size(440, 390)
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.MaximizeBox = $false
+    $dialog.MinimizeBox = $false
+    $dialog.ShowInTaskbar = $false
+
+    $lblPrompt = Add-Control (New-Object Windows.Forms.Label) 16 12 408 22 $dialog
+    $lblPrompt.Text = 'Select the indexed folders to include in the next copy.'
+    $folderList = Add-Control (New-Object Windows.Forms.CheckedListBox) 16 40 408 292 $dialog
+    $folderList.CheckOnClick = $true
+    for ($i = 0; $i -lt $folders.Count; $i++) {
+        [void]$folderList.Items.Add($folders[$i])
+        $checked = $null -eq $script:selectedFolders -or ($script:selectedFolders -contains $folders[$i])
+        $folderList.SetItemChecked($i, $checked)
+    }
+
+    $btnSelectAll = Add-Control (New-Object Windows.Forms.Button) 16 348 92 28 $dialog
+    $btnSelectAll.Text = 'Select all'
+    $btnSelectAll.Add_Click({
+        for ($i = 0; $i -lt $folderList.Items.Count; $i++) { $folderList.SetItemChecked($i, $true) }
+    })
+    $btnSelectNone = Add-Control (New-Object Windows.Forms.Button) 116 348 98 28 $dialog
+    $btnSelectNone.Text = 'Select none'
+    $btnSelectNone.Add_Click({
+        for ($i = 0; $i -lt $folderList.Items.Count; $i++) { $folderList.SetItemChecked($i, $false) }
+    })
+    $btnCancelFolders = Add-Control (New-Object Windows.Forms.Button) 238 348 86 28 $dialog
+    $btnCancelFolders.Text = 'Cancel'
+    $btnCancelFolders.DialogResult = [Windows.Forms.DialogResult]::Cancel
+    $btnApplyFolders = Add-Control (New-Object Windows.Forms.Button) 334 348 90 28 $dialog
+    $btnApplyFolders.Text = 'Apply'
+    $btnApplyFolders.DialogResult = [Windows.Forms.DialogResult]::OK
+    $dialog.AcceptButton = $btnApplyFolders
+    $dialog.CancelButton = $btnCancelFolders
+
+    try {
+        if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) {
+            $selected = New-Object 'System.Collections.Generic.List[string]'
+            for ($i = 0; $i -lt $folderList.Items.Count; $i++) {
+                if ($folderList.GetItemChecked($i)) { $selected.Add([string]$folderList.Items[$i]) }
+            }
+            if ($selected.Count -eq $folders.Count) { $script:selectedFolders = $null }
+            else { $script:selectedFolders = [string[]]$selected.ToArray() }
+            Update-IndexStatus
+        }
+    } finally { $dialog.Dispose() }
+}
+
 function Update-DeviceStatus {
     $state = Get-IPhoneState
     switch ($state.Status) {
@@ -196,27 +260,33 @@ function Update-DeviceStatus {
 }
 
 function Set-Busy([bool]$Busy) {
-    foreach ($ctl in @($btnCopy, $btnVerify, $btnBrowse, $btnRefresh, $txtDest, $numRetries, $btnGenerateIndex, $btnLoadIndex)) { $ctl.Enabled = -not $Busy }
+    foreach ($ctl in @($btnCopy, $btnVerify, $btnBrowse, $btnRefresh, $txtDest, $numRetries, $btnGenerateIndex, $btnLoadIndex, $btnFolders)) { $ctl.Enabled = -not $Busy }
     $btnClearIndex.Enabled = -not $Busy -and $null -ne $sync.Index
     $btnRescanUnreadable.Enabled = -not $Busy
+    $btnFolders.Enabled = -not $Busy -and $null -ne $sync.Index
     $btnStop.Enabled = $Busy
     $btnCopy.BackColor = if ($Busy) { [Drawing.Color]::FromArgb(160, 190, 230) } else { $C.Accent }
 }
 
 function Update-IndexStatus {
     $current = $sync.Index
+    if (-not [object]::ReferenceEquals($script:displayedIndex, $current)) { $script:selectedFolders = $null }
     $script:displayedIndex = $current
     if ($null -eq $current) {
         $lblIndexFile.Text = 'No index loaded. Copy and check scan the phone fresh every time.'
         $lblIndexInfo.Text = ''; $lblIndexWarning.Text = ''
         $btnRescanUnreadable.Visible = $false
+        $btnFolders.Enabled = $false
         $toolTip.SetToolTip($lblIndexFile, '')
         $toolTip.SetToolTip($lblIndexInfo, '')
     } else {
+        $folders = @(Get-IndexFolders $current)
         $lblIndexFile.Text = 'Index: ' + [IO.Path]::GetFileName($current.Path)
         $toolTip.SetToolTip($lblIndexFile, $current.Path)
         $created = [DateTimeOffset]::Parse($current.Data.GeneratedAt).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz')
         $lblIndexInfo.Text = 'Generated: {0}   |   Files: {1:N0}   |   Size: {2}' -f $created, $current.Data.FileCount, (Format-Size $current.Data.TotalBytes)
+        $selectedCount = if ($null -eq $script:selectedFolders) { $folders.Count } else { @($script:selectedFolders | Where-Object { $folders -contains $_ }).Count }
+        $lblIndexInfo.Text += "   |   Copy folders: $selectedCount/$($folders.Count)"
         $toolTip.SetToolTip($lblIndexInfo, "$($lblIndexInfo.Text) ($($current.Data.TotalBytes) bytes)")
         if ($current.Data.ScanStartedAt) {
             $toolTip.SetToolTip($lblIndexInfo, "$($lblIndexInfo.Text) ($($current.Data.TotalBytes) bytes); scan started: $($current.Data.ScanStartedAt)")
@@ -234,6 +304,7 @@ function Update-IndexStatus {
             $lblIndexWarning.Text = 'Saved snapshot: photos taken later are not included. Clear the index or generate a new one to refresh.'
             $toolTip.SetToolTip($lblIndexWarning, '')
         }
+        $btnFolders.Enabled = -not $sync.Running
     }
     $btnClearIndex.Enabled = -not $sync.Running -and $null -ne $current
 }
@@ -286,6 +357,10 @@ function Get-CopyEtaText($Progress, [hashtable]$Estimate, [double]$NowSeconds) {
 
 function Start-Worker([string]$Mode) {
     if ($script:worker) { return }
+    if ($Mode -eq 'Copy' -and $sync.Index -and $null -ne $script:selectedFolders -and $script:selectedFolders.Count -eq 0) {
+        [Windows.Forms.MessageBox]::Show('Select at least one indexed folder to copy.', 'DCIM Rescue', 'OK', 'Information') | Out-Null
+        return
+    }
     $freshScan = $false
     if ($Mode -ne 'Rescan' -and ($Mode -eq 'Generate' -or $null -eq $sync.Index)) {
         $choice = Get-ScanStartChoice
@@ -299,6 +374,10 @@ function Start-Worker([string]$Mode) {
         catch { [Windows.Forms.MessageBox]::Show("Can't use this folder:`n$($_.Exception.Message)", 'DCIM Rescue', 'OK', 'Error') | Out-Null; return }
     }
     Save-Settings
+    $copyFolders = $null
+    if ($Mode -eq 'Copy' -and $sync.Index -and $null -ne $script:selectedFolders) {
+        $copyFolders = [string[]]@($script:selectedFolders)
+    }
 
     $sync.Stop = $false; $sync.Running = $true; $sync.Result = $null; $sync.Progress = $null; $sync.Mode = $Mode
     $script:etaEstimate = @{ Seconds = $null; UpdatedAt = 0.0; LastProgress = $null }
@@ -316,20 +395,25 @@ function Start-Worker([string]$Mode) {
     $ps = [powershell]::Create()
     $ps.Runspace = $rs
     [void]$ps.AddScript({
-        param($CorePath, $IndexPath, $IndexDirectory, $Mode, $Destination, $Retries, $FreshScan)
+        param($CorePath, $IndexPath, $IndexDirectory, $Mode, $Destination, $Retries, $FreshScan, $CopyFolders)
         try {
             . $CorePath
             . $IndexPath
             $log = { param($line, $level) $sync.Queue.Enqueue(@($line, $level)) }
             $progress = { param($p) $sync.Progress = $p }
             $stop = { $sync.Stop }
-            $sync.Result = Invoke-IndexedTask -Mode $Mode -State $sync -IndexDirectory $IndexDirectory -Destination $Destination -MaxRetries $Retries -Log $log -Progress $progress -ShouldStop $stop -FreshScan:$FreshScan
+            $taskArgs = @{
+                Mode = $Mode; State = $sync; IndexDirectory = $IndexDirectory; Destination = $Destination
+                MaxRetries = $Retries; Log = $log; Progress = $progress; ShouldStop = $stop; FreshScan = $FreshScan
+            }
+            if ($null -ne $CopyFolders) { $taskArgs.CopyFolders = $CopyFolders }
+            $sync.Result = Invoke-IndexedTask @taskArgs
         } catch {
             $sync.Queue.Enqueue(@("Unexpected error: $($_.Exception.Message)", 'Error'))
         } finally {
             $sync.Running = $false
         }
-    }).AddArgument($corePath).AddArgument($indexPath).AddArgument($indexDirectory).AddArgument($Mode).AddArgument($dest).AddArgument([int]$numRetries.Value).AddArgument($freshScan)
+    }).AddArgument($corePath).AddArgument($indexPath).AddArgument($indexDirectory).AddArgument($Mode).AddArgument($dest).AddArgument([int]$numRetries.Value).AddArgument($freshScan).AddArgument($copyFolders)
     $script:worker = @{ PS = $ps; RS = $rs; Handle = $ps.BeginInvoke() }
 }
 
@@ -389,7 +473,7 @@ function Complete-Worker {
             $gone = @($r.NotOnPhone).Count
             $goneText = if ($gone) { "`nNo longer on the phone (skipped): $gone" } else { '' }
             $lblStatus.Text = if ($gone) { "Done! $gone indexed files are no longer on the phone - generate a new index to refresh." } else { "Done! All $($r.Total) files are in the folder ($(Format-Size $r.TotalBytes))." }
-            [Windows.Forms.MessageBox]::Show("Done!`n`nFiles in the list: $($r.Total) ($(Format-Size $r.TotalBytes))`nCopied now: $($r.Copied)`nAlready there: $($r.Skipped)$goneText`nFailed: 0", 'DCIM Rescue', 'OK', 'Information') | Out-Null
+            [Windows.Forms.MessageBox]::Show("Done!`n`nFiles in the selected folders: $($r.Total) ($(Format-Size $r.TotalBytes))`nCopied now: $($r.Copied)`nAlready there: $($r.Skipped)$goneText`nFailed: 0", 'DCIM Rescue', 'OK', 'Information') | Out-Null
         } else {
             $lblStatus.Text = "$($r.Failed.Count) files failed. Press ""Start copying"" again - only missing files will be copied."
             [Windows.Forms.MessageBox]::Show("$($r.Failed.Count) files could not be copied even after retries.`n`nMake sure the phone stays unlocked and press ""Start copying"" again - only the missing files will be copied.", 'DCIM Rescue', 'OK', 'Warning') | Out-Null
@@ -425,6 +509,7 @@ $btnBrowse.Add_Click({
 
 $btnCopy.Add_Click({ Start-Worker 'Copy' })
 $btnVerify.Add_Click({ Start-Worker 'Verify' })
+$btnFolders.Add_Click({ Show-FolderSelectionDialog })
 $btnGenerateIndex.Add_Click({ Start-Worker 'Generate' })
 $btnRescanUnreadable.Add_Click({ Start-Worker 'Rescan' })
 
